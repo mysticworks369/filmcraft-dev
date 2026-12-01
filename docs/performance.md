@@ -4,6 +4,23 @@
 and `.md` (options and sections: [testing.md](testing.md) §5). Agents read live counters with
 `perf.stats` ([control-protocol.md](control-protocol.md)).
 
+## Stacked 5.3K live playback
+
+Run `cargo xtask bench --sections playback --only gopro-stack2-live --hw auto --repeat 3`
+on a hardware HEVC decoder with a GPU. Substitute `gopro-stack3-live` or `gopro-stack4-live`
+to change the number of layers. The fixtures are eight seconds of generated 5312×2988 HEVC
+at 30 fps. The output is a 1080×1920 sequence with overlapping, translucent upper layers.
+
+Each repetition starts a fresh session with empty source and monitor caches. The bench checks
+each layer's contribution in a separate session first. It measures Full, Half, Quarter and Half
+with draft decoding. In these cases `shown` counts the exact picture completing presentation
+within its 30 fps slot, including the initial picture if it was ready at the end of preroll.
+Every other slot counts as dropped, including the tail. `longest_miss` is in frames.
+`first_motion_ms` includes preroll and ends when the first picture beyond the starting frame is
+presented. A null value means none arrived. `uploaded_mb_per_shown` is undefined when no frames
+were on time. The report includes fixture Git blob IDs and the section's peak resident memory.
+The bench prepares no proxies or rendered previews.
+
 ## Interactive builds and redraw work
 
 For interactive editing, build with `cargo build --release -p filmcraft --features whisper` and

@@ -54,7 +54,26 @@ const X265_MAIN10: &[&str] = &[
 const AV1_AOM: &[&str] = &["-c:v", "libaom-av1", "-crf", "35", "-b:v", "0", "-cpu-used", "8", "-row-mt", "1", "-g", "48", "-pix_fmt", "yuv420p"];
 const PRORES: &[&str] = &["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le", "-vendor", "apl0"];
 
+const STACK_HEVC: &[&str] = &[
+    "-c:v",
+    "libx265",
+    "-preset",
+    "ultrafast",
+    "-crf",
+    "22",
+    "-pix_fmt",
+    "yuv420p",
+    "-tag:v",
+    "hvc1",
+    "-x265-params",
+    "keyint=60:min-keyint=60:scenecut=0:bframes=2:pools=4:log-level=error",
+];
+
 const SPECS: &[Spec] = &[
+    Spec { name: "stack53-v1-0.mp4", src: "testsrc2=s=5312x2988:r=30:d=8,hue=h=0,noise=alls=5:allf=t:all_seed=0", secs: 8, audio: false, codec: STACK_HEVC },
+    Spec { name: "stack53-v1-1.mp4", src: "testsrc2=s=5312x2988:r=30:d=8,hue=h=80,noise=alls=5:allf=t:all_seed=1", secs: 8, audio: false, codec: STACK_HEVC },
+    Spec { name: "stack53-v1-2.mp4", src: "testsrc2=s=5312x2988:r=30:d=8,hue=h=160,noise=alls=5:allf=t:all_seed=2", secs: 8, audio: false, codec: STACK_HEVC },
+    Spec { name: "stack53-v1-3.mp4", src: "testsrc2=s=5312x2988:r=30:d=8,hue=h=240,noise=alls=5:allf=t:all_seed=3", secs: 8, audio: false, codec: STACK_HEVC },
     // Playback scenarios (also used by `bench_playback`).
     Spec { name: "a1080.mp4", src: "testsrc2=s=1920x1080:r=24000/1001:d=20,noise=alls=6:allf=t", secs: 20, audio: true, codec: X264 },
     Spec { name: "b1080.mp4", src: "mandelbrot=s=1920x1080:r=24000/1001,trim=duration=20,noise=alls=6:allf=t", secs: 20, audio: false, codec: X264 },

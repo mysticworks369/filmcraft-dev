@@ -39,12 +39,19 @@ pub fn import(s: &mut Session, path: &Path) -> ItemId {
 /// opacity %) Motion/Opacity settings per layer.
 pub fn build_sequence(s: &mut Session, w: u32, h: u32, layers: &[(ItemId, f64, Option<(f64, f64)>, f64, f64)], effects: &[&str], secs: f64) -> ItemId {
     let per_layer: Vec<&[&str]> = (0..layers.len()).map(|i| if i == 0 { effects } else { &[][..] }).collect();
-    build_sequence_fx(s, w, h, layers, &per_layer, secs)
+    build_sequence_fx(s, (w, h), FrameRate::FPS_23_976, layers, &per_layer, secs)
 }
 
 /// As [`build_sequence`], with the effect ids of each layer (`per_layer[i]` on V(i+1)).
-pub fn build_sequence_fx(s: &mut Session, w: u32, h: u32, layers: &[(ItemId, f64, Option<(f64, f64)>, f64, f64)], per_layer: &[&[&str]], secs: f64) -> ItemId {
-    let rate = FrameRate::FPS_23_976;
+pub fn build_sequence_fx(
+    s: &mut Session,
+    size: (u32, u32),
+    rate: FrameRate,
+    layers: &[(ItemId, f64, Option<(f64, f64)>, f64, f64)],
+    per_layer: &[&[&str]],
+    secs: f64,
+) -> ItemId {
+    let (w, h) = size;
     let sizes: Vec<(u32, u32)> = layers
         .iter()
         .map(|l| match s.project.item(l.0).map(|i| &i.kind) {
@@ -214,6 +221,10 @@ pub struct PlayReport {
     pub uploaded_mb: f64,
     pub load: String,
     pub preroll_ms: f64,
+    /// Slots whose exact picture was on screen before the slot ended, including the tail.
+    pub exact_slots: Vec<bool>,
+    /// First presented picture after the initial frame, measured from Play (including preroll).
+    pub first_motion_ms: Option<f64>,
 }
 
 pub fn pct(v: &[f64], p: f64) -> f64 {
@@ -273,6 +284,9 @@ impl Bench {
         // ready (or the timeout), then start the clock.
         let first = rate.frame_at(start);
         let last_frame = rate.frame_at(q.duration()) - 1;
+        let slots = (rate.frame_at(end - Tick(1)) - first + 1).max(0) as usize;
+        let mut exact_slots = vec![false; slots];
+        let mut first_motion_ms = None;
         let t_pre = Instant::now();
         loop {
             let key = FrameKey { target, frame: first, size, revision: s.revision, draft: self.draft };
@@ -286,6 +300,9 @@ impl Bench {
         }
         let preroll_ms = ms(t_pre.elapsed());
         let anchor = Instant::now();
+        if let Some(slot) = exact_slots.first_mut() {
+            *slot = display.last.is_some_and(|k| k.target == target && k.frame == first && k.revision == s.revision && k.size == size && k.draft == self.draft);
+        }
         let mut due_at: HashMap<i64, Instant> = HashMap::new();
         let mut next = anchor;
         let mut frame;
@@ -301,6 +318,18 @@ impl Bench {
             self.server.schedule_playback(key, rate, scale, &project, 1.0, false);
             let exact = display.refresh(&self.server, key);
             meter.refresh(frame, exact);
+            let presented_at = Instant::now();
+            if first_motion_ms.is_none()
+                && display.last.is_some_and(|k| k.target == target && k.frame > first && k.revision == s.revision && k.size == size && k.draft == self.draft)
+            {
+                first_motion_ms = Some(ms(presented_at - t_pre));
+            }
+            if exact
+                && (presented_at - anchor).as_secs_f64() < (rate.tick_of(frame + 1) - start).seconds()
+                && let Some(slot) = exact_slots.get_mut((frame - first) as usize)
+            {
+                *slot = true;
+            }
             next += period;
             let now = Instant::now();
             if next > now {
@@ -335,6 +364,8 @@ impl Bench {
             uploaded_mb: (display.uploaded - up0) as f64 / 1e6,
             load: load_avg(),
             preroll_ms,
+            exact_slots,
+            first_motion_ms,
             ..Default::default()
         };
         let last = rate.frame_at(end - Tick(1));

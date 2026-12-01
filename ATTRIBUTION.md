@@ -125,6 +125,7 @@ is traced or derived from Adobe artwork.
 | Script window marks, candle outlines, off-screen notation, and thumbnail frames | `crates/ui-egui/src/panels/script/canvas.rs`: original generic vector shapes drawn with the egui painter |
 | Source and Program range braces and trim hover cues | `crates/ui-egui/src/panels/monitor.rs` and `source_range.rs`: original generic vector shapes by FilmCraft contributors, MIT OR Apache-2.0; no third-party artwork |
 | Align / distribute / paragraph-alignment glyphs in the graphics panel | `crates/ui-egui/src/panels/graphics.rs` (`align_glyph`): bars and lines drawn with the egui painter |
+| Stacked 5.3K playback fixtures (four local MP4s) | Original synthetic moving patterns, generated on demand with ffmpeg testsrc2, hue and seeded noise by `crates/ui-egui/examples/bench/fixtures.rs`. |
 | Demo footage (ocean sunset, aurora, city night, dunes, forest, plasma), bars and tone, counting leader, colour matte | `crates/media/src/generators.rs` |
 | Built-in graphics templates (Lower Third – Slab / Rule, Ticker – Crawl, Title – Centered / Boxed, End Credits – Roll, Callout – Pointer / Tag) and their placeholder text | `crates/project/src/gtemplate.rs` (`builtin_templates`): original designs defined in code with the bundled Inter font; thumbnails are rendered at runtime, no template, image or font files |
 | Color Grading "Look" presets (Teal & Orange, Warm Film, …) | `crates/render/src/effects.rs` (`apply_look`): procedural colour transforms, not LUT files |

@@ -19,6 +19,7 @@ mod fixtures;
 #[allow(dead_code)]
 mod playback;
 mod sections;
+mod stacks;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -124,6 +125,10 @@ fn orchestrate(args: &[String], o: &Opts) {
         eprintln!("== {name} (load {})", playback::load_avg());
         let output = cmd.stderr(std::process::Stdio::piped()).output().expect("run section");
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() && name == "playback" && o.only.as_deref().is_some_and(|f| f.starts_with("gopro-stack")) {
+            eprintln!("{stderr}");
+            std::process::exit(1);
+        }
         // pass the child's progress output through (minus the time report)
         for l in child_lines(&stderr) {
             eprintln!("  {l}");

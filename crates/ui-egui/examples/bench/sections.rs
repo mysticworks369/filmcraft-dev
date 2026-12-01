@@ -188,7 +188,7 @@ pub fn seek(o: &Opts) -> Vec<Value> {
 
 // ------------------------------------------------------------------------------------ playback
 
-fn new_bench(s: &Session, seconds: f64) -> Bench {
+pub(super) fn new_bench(s: &Session, seconds: f64) -> Bench {
     let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), FrameServer::default_workers());
     server.set_profiling(true);
     Bench { server, refresh_hz: 60.0, seconds, draft: false }
@@ -197,6 +197,10 @@ fn new_bench(s: &Session, seconds: f64) -> Bench {
 /// Program-monitor playback through the real scheduler (see `playback.rs`), frames shown vs
 /// dropped over N seconds.
 pub fn playback(o: &Opts) -> Vec<Value> {
+    // The 5.3K hardware baseline is opt-in. Other platforms and the default suite keep their cases.
+    if let Some(filter) = o.only.as_deref().filter(|f| f.starts_with("gopro-stack")) {
+        return crate::stacks::measure(o, filter);
+    }
     let seconds = if o.quick { 4.0 } else { 8.0 };
     // (scenario, resolution, scale, draft decoding)
     let cases: &[(&str, &str, f32, bool)] = &[
@@ -499,7 +503,7 @@ pub fn export(o: &Opts) -> Vec<Value> {
                 // PiP layers: (scale %, position, rotation, opacity %); effects per layer, GPU-capable only
                 let layers = [(a, 100.0, None, 0.0, 100.0), (a, 50.0, Some((480.0, -270.0)), 0.0, 100.0), (a, 33.0, Some((-560.0, 300.0)), 0.0, 70.0)];
                 let per_layer: [&[&str]; 3] = [&["proc_amp", "gaussian_blur", "vignette"], &["brightness_contrast"], &["sharpen"]];
-                playback::build_sequence_fx(&mut s, 1920, 1080, &layers, &per_layer, secs)
+                playback::build_sequence_fx(&mut s, (1920, 1080), FrameRate::FPS_23_976, &layers, &per_layer, secs)
             } else {
                 playback::build_sequence(&mut s, 1920, 1080, &[(a, 100.0, None, 0.0, 100.0)], &[], secs)
             };
