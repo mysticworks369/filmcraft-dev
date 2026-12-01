@@ -475,13 +475,6 @@ impl Bench {
         let q = s.project.sequence(seq).expect("seq");
         let rate = q.settings.frame_rate;
         let frames = rate.frame_at(q.duration()).max(1);
-        let project = s.project.clone();
-        let target = display.target(seq);
-        let size = (scale * 1000.0) as u32;
-        let period = Duration::from_secs_f64(1.0 / self.refresh_hz);
-        let gop0 = filmcraft_codecs::gop_stats();
-        let p0 = process_cpu_time().unwrap_or_default();
-        let mut rep = ScrubReport { load: load_avg(), ..Default::default() };
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             rng ^= rng << 13;
@@ -489,39 +482,74 @@ impl Bench {
             rng ^= rng << 17;
             rng
         };
+        let jumps: Vec<_> = (0..seeks).map(|_| (next() % frames as u64) as i64).collect();
+        let paths: Vec<_> = (0..drags)
+            .map(|_| {
+                let from = (next() % (frames - drag_frames).max(1) as u64) as i64;
+                (from, (from + drag_frames - 1).min(frames - 1))
+            })
+            .collect();
+        self.scrub_path(s, seq, display, scale, ScrubPath { jumps: &jumps, drags: &paths, timeout })
+    }
+
+    pub fn scrub_path(&self, s: &Session, seq: ItemId, display: &mut Display, scale: f32, path: ScrubPath<'_>) -> ScrubReport {
+        display.present.clear();
+        let rate = s.project.sequence(seq).expect("sequence").settings.frame_rate;
+        let project = s.project.clone();
+        let target = display.target(seq);
+        let size = (scale * 1000.0) as u32;
+        let period = Duration::from_secs_f64(1.0 / self.refresh_hz);
+        let gop0 = filmcraft_codecs::gop_stats();
+        let p0 = process_cpu_time().unwrap_or_default();
+        let mut rep = ScrubReport { load: load_avg(), ..Default::default() };
+        let key = |frame| FrameKey { target, frame, size, revision: s.revision, draft: false };
         let wait = |display: &mut Display, key: FrameKey, start: Instant| -> Option<f64> {
             loop {
                 self.server.request(key, rate.tick_of(key.frame), scale, &project, 0);
-                if display.refresh(&self.server, key) {
-                    return Some(ms(start.elapsed()));
-                }
-                if start.elapsed() >= timeout {
+                let exact = display.refresh(&self.server, key);
+                let elapsed = start.elapsed();
+                if elapsed >= path.timeout {
                     return None;
+                }
+                if exact && display.last == Some(key) {
+                    return Some(ms(elapsed));
                 }
                 std::thread::sleep(period);
             }
         };
-        for _ in 0..seeks {
-            let frame = (next() % frames as u64) as i64;
-            let key = FrameKey { target, frame, size, revision: s.revision, draft: false };
-            match wait(display, key, Instant::now()) {
+        for &frame in path.jumps {
+            let elapsed = wait(display, key(frame), Instant::now());
+            rep.seek_samples.push(elapsed);
+            match elapsed {
                 Some(l) => rep.seek_ms.push(l),
                 None => rep.timeouts += 1,
             }
         }
-        for _ in 0..drags {
-            let from = (next() % (frames - drag_frames).max(1) as u64) as i64;
-            for f in from..from + drag_frames {
-                let key = FrameKey { target, frame: f.min(frames - 1), size, revision: s.revision, draft: false };
-                self.server.request(key, rate.tick_of(key.frame), scale, &project, 0);
-                if display.refresh(&self.server, key) {
+        for &(from, to) in path.drags {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut previous = display.last;
+            for step in 0..=from.abs_diff(to) {
+                let frame = from + (to - from).signum() * step as i64;
+                let wanted = key(frame);
+                self.server.request(wanted, rate.tick_of(frame), scale, &project, 0);
+                if display.refresh(&self.server, wanted) {
                     rep.drag_shown += 1;
                 }
+                if let Some(shown) = display.last
+                    && previous != Some(shown)
+                    && shown == key(shown.frame)
+                    && (from.min(frame)..=from.max(frame)).contains(&shown.frame)
+                {
+                    seen.insert(shown.frame);
+                }
+                previous = display.last;
                 rep.drag_steps += 1;
                 std::thread::sleep(period);
             }
-            let key = FrameKey { target, frame: (from + drag_frames).min(frames - 1), size, revision: s.revision, draft: false };
-            match wait(display, key, Instant::now()) {
+            rep.distinct_per_drag.push(seen.len());
+            let elapsed = wait(display, key(to), Instant::now());
+            rep.release_samples.push(elapsed);
+            match elapsed {
                 Some(l) => rep.settle_ms.push(l),
                 None => rep.timeouts += 1,
             }
@@ -529,6 +557,7 @@ impl Bench {
         self.server.retain_queue(|_| false);
         std::thread::sleep(Duration::from_millis(50));
         rep.process_cpu_ms = ms(process_cpu_time().unwrap_or_default().saturating_sub(p0));
+        rep.present_ms = display.present.iter().map(|&t| ms(t)).collect();
         rep.gop = filmcraft_codecs::gop_stats() - gop0;
         rep
     }
@@ -543,10 +572,21 @@ pub struct ScrubPlan {
     pub timeout: Duration,
 }
 
+pub struct ScrubPath<'a> {
+    pub jumps: &'a [i64],
+    /// Inclusive endpoints, in pointer order.
+    pub drags: &'a [(i64, i64)],
+    pub timeout: Duration,
+}
+
 /// Result of [`Bench::scrub`].
 #[derive(Default)]
 pub struct ScrubReport {
     pub seek_ms: Vec<f64>,
+    pub seek_samples: Vec<Option<f64>>,
+    pub release_samples: Vec<Option<f64>>,
+    pub present_ms: Vec<f64>,
+    pub distinct_per_drag: Vec<usize>,
     pub settle_ms: Vec<f64>,
     pub timeouts: usize,
     pub drag_steps: usize,

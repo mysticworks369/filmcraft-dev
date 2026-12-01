@@ -335,3 +335,71 @@ fn playback_at_a_newer_revision_keeps_the_frame_being_rendered() {
     d.ready(key(frame, 9001));
     d.ready(key(frame, 9002));
 }
+
+/// A pointer release must keep the last ruler position. Moving the upper layer away from
+/// that time must replace the cached composite, even though the playhead hasn't moved.
+#[test]
+fn stacked_ruler_release_shows_the_edited_picture() {
+    use filmcraft_ui_egui::state::PlaybackRes;
+    let fixtures = std::env::var_os("FILMCRAFT_STACK_FIXTURES").map(std::path::PathBuf::from);
+    let mut session = filmcraft_engine::Session::default();
+    let (w, h) = if fixtures.is_some() { (1080, 1920) } else { (180, 320) };
+    session.execute("file.newSequence", json!({"name":"Stack","width":w,"height":h,"fps":30,"video":2,"audio":1})).unwrap();
+    if fixtures.is_some() {
+        filmcraft_platform::register();
+    }
+    let mut upper = 0;
+    for (i, color) in ["#1030ff", "#fa5012"].into_iter().enumerate() {
+        let item = if let Some(dir) = &fixtures {
+            let path = dir.join(format!("stack53-v1-{i}.mp4"));
+            assert!(path.is_file(), "missing {}", path.display());
+            session.execute("file.import", json!({"paths":[path]})).unwrap()["items"][0].as_u64().unwrap()
+        } else {
+            session.execute("file.newColorMatte", json!({"color":color,"width":w,"height":h,"seconds":8})).unwrap()["item"].as_u64().unwrap()
+        };
+        let clip =
+            session.execute("timeline.place", json!({"item":item,"track":format!("V{}", i+1),"time":0,"audio":false})).unwrap()["clips"][0].as_u64().unwrap();
+        if i == 1 {
+            upper = clip;
+            session.execute("effects.setParam", json!({"clip":clip,"effect":"opacity","param":"opacity","value":45.0})).unwrap();
+        }
+    }
+    let (tx, rx) = channel();
+    let mut app = FilmcraftApp::new(session).with_control(rx);
+    app.ui.program.paused_res = PlaybackRes::Half;
+    app.ui.program.res = PlaybackRes::Half;
+    app.ui.timeline.target_pps = 100.;
+    app.ui.timeline.pps = 100.;
+    let harness = build(builder().with_step_dt(1.0 / 60.0), app);
+    let mut d = start(Driver { harness, tx });
+    let r = crate::support::egui_rect(d.expect_rect("timeline.ruler"));
+    let px = d.harness.state().ui.timeline.pps as f32;
+    let point = |seconds: f32| egui::pos2(r.left() + seconds * px, r.center().y);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    d.harness.input_mut().events.extend([egui::Event::PointerMoved(point(1.)), button(point(1.), true)]);
+    d.frames(1);
+    let first = d.settled();
+    d.harness.input_mut().events.push(egui::Event::PointerMoved(point(3.)));
+    d.frames(1);
+    let forward = d.settled();
+    d.harness.input_mut().events.push(egui::Event::PointerMoved(point(2.)));
+    d.frames(1);
+    let reverse = d.settled();
+    assert_eq!((first.frame, forward.frame, reverse.frame), (30, 90, 60), "the screen follows the pointer in both directions");
+    d.harness.input_mut().events.push(button(point(2.), false));
+    d.frames(1);
+    assert_eq!(d.settled(), reverse);
+    let before = d.harness.state().frames.get(&reverse).expect("displayed two-layer pixels");
+    let to = filmcraft_time::FrameRate::FPS_30.tick_of(reverse.frame + 1);
+    d.exec("timeline.move", json!({"moves":[{"clip":upper,"track":"V2","time":to.0}],"linked":false}));
+    let after = d.settled();
+    assert_eq!(after.frame, reverse.frame);
+    assert!(after.revision > reverse.revision);
+    let base = d.harness.state().frames.get(&after).expect("displayed base-layer pixels");
+    assert!(before.px != base.px, "the old upper-layer picture persisted after the move");
+    d.harness.state_mut().play(1.);
+    wait_for("motion at the edited revision", Duration::from_millis(8), || {
+        d.frames(1);
+        d.harness.state().program_picture().is_some_and(|k| k.revision == after.revision && k.frame > after.frame)
+    });
+}

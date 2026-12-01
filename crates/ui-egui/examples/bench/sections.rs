@@ -265,6 +265,9 @@ pub fn playback(o: &Opts) -> Vec<Value> {
 /// Scrubbing: random seeks and playhead drags at full resolution; time until the exact frame
 /// under the playhead is on screen.
 pub fn scrub(o: &Opts) -> Vec<Value> {
+    if let Some(filter) = o.only.as_deref().filter(|f| f.starts_with("gopro-stack")) {
+        return crate::stacks::measure_scrub(o, filter);
+    }
     let (seeks, drags) = if o.quick { (8, 3) } else { (24, 8) };
     let mut rows = Vec::new();
     for scenario in ["h264-1080", "h264-2160", "hevc-2160"].into_iter().filter(|s| o.wants(s)) {

@@ -96,6 +96,11 @@ fn measure_run(paths: &[PathBuf], hashes: &[String], scenario: &str, res: &str, 
     eprintln!("{scenario} {res} #{rep}: {shown}/240 on time, {dropped} dropped");
     // FrameServer cancels workers on drop. Wait for their source pool to be released
     // before taking process-wide decoder counters in the next run.
+    finish_run(bench, s);
+    row
+}
+
+fn finish_run(bench: playback::Bench, s: Session) {
     let pool = Arc::downgrade(&s.media);
     drop(bench);
     drop(s);
@@ -104,7 +109,6 @@ fn measure_run(paths: &[PathBuf], hashes: &[String], scenario: &str, res: &str, 
         assert!(Instant::now() < deadline, "previous playback workers did not stop");
         std::thread::sleep(Duration::from_millis(10));
     }
-    row
 }
 
 pub(super) fn measure(opts: &Opts, filter: &str) -> Vec<Value> {
@@ -115,9 +119,7 @@ pub(super) fn measure(opts: &Opts, filter: &str) -> Vec<Value> {
         if !scenario.contains(filter) {
             continue;
         }
-        let paths: Vec<_> = (0..count).map(|i| fixtures::fixture(&format!("stack53-v1-{i}.mp4")).expect("missing 5.3K fixture")).collect();
-        let hashes: Vec<_> = paths.iter().map(|p| signature(p)).collect();
-        verify_contributions(&paths);
+        let (paths, hashes) = checked_fixtures(count);
         for (res, scale, draft) in [("full", 1.0, false), ("half", 0.5, false), ("quarter", 0.25, false), ("half draft", 0.5, true)] {
             for rep in 1..=opts.repeat {
                 rows.push(measure_run(&paths, &hashes, &scenario, res, scale, draft, rep));
@@ -126,4 +128,103 @@ pub(super) fn measure(opts: &Opts, filter: &str) -> Vec<Value> {
     }
     assert!(!rows.is_empty(), "no 5.3K playback cases matched {filter}");
     rows
+}
+
+fn checked_fixtures(count: usize) -> (Vec<PathBuf>, Vec<String>) {
+    let paths: Vec<_> = (0..count).map(|i| fixtures::fixture(&format!("stack53-v1-{i}.mp4")).expect("missing 5.3K fixture")).collect();
+    let hashes = paths.iter().map(|p| signature(p)).collect();
+    verify_contributions(&paths);
+    (paths, hashes)
+}
+
+pub(super) fn measure_scrub(opts: &Opts, filter: &str) -> Vec<Value> {
+    assert!(opts.gpu && opts.hw == "auto" && !opts.quick && opts.repeat > 0, "live scrub requires GPU, hardware and full-length sources");
+    let mut rows = Vec::new();
+    for layers in 2..=4 {
+        let scenario = format!("gopro-stack{layers}-scrub");
+        if scenario.contains(filter) {
+            let (paths, hashes) = checked_fixtures(layers);
+            for rep in 1..=opts.repeat {
+                rows.push(scrub_run(&paths, &hashes, &scenario, rep));
+            }
+        }
+    }
+    assert!(!rows.is_empty(), "no live scrub cases matched {filter}");
+    rows
+}
+
+fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: usize) -> Value {
+    // The second phase revisits the last released frame after a real upper-track move.
+    // Every sampled frame still contains every source after that two-frame shift.
+    let original_jumps = [63, 156, 27, 208, 68, 46, 183, 114, 224, 35, 92, 174];
+    let edited_jumps = [87, 212, 44, 178, 32, 126, 204, 56, 166, 98, 222, 77];
+    let drags = [(34, 57), (185, 162), (95, 118), (110, 87)];
+    let resume_frame = drags.last().expect("last drag").1;
+    let (mut s, seq) = session(paths);
+    let bench = sections::new_bench(&s, 1.0);
+    let mut display = playback::Display::new(true);
+    assert!(display.gpu_available(), "live scrub requires GPU composition");
+    assert_eq!(s.media.open_sources(), 0);
+    assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
+    let hw0 = filmcraft_codecs::hw::hw_stats();
+    let load = playback::load_avg();
+    let mut phases = Vec::new();
+    let mut seeks = Vec::new();
+    let mut releases = Vec::new();
+    let mut steps = 0;
+    let mut moving = 0;
+    let mut timeouts = 0;
+    let mut decoded = 0;
+    for (phase, jumps) in [("original", original_jumps), ("after_move", edited_jumps)] {
+        if phase == "after_move" {
+            let track = &s.project.sequence(seq).expect("sequence").video_tracks[1];
+            let clip = track.items[0].id;
+            let start = FrameRate::FPS_30.tick_of(2);
+            let revision = s.revision;
+            s.execute("timeline.move", json!({"moves":[{"clip":clip.0,"track":track.id.0,"time":start.0}],"linked":false})).expect("move upper clip");
+            assert!(s.revision > revision);
+            assert_eq!(s.project.sequence(seq).expect("sequence").video_tracks[1].items[0].start, start);
+        }
+        let r = bench.scrub_path(&s, seq, &mut display, 0.5, playback::ScrubPath { jumps: &jumps, drags: &drags, timeout: Duration::from_secs(8) });
+        assert_eq!((r.seek_samples.len(), r.release_samples.len(), r.drag_steps), (12, 4, 96));
+        let records = bench.server.take_records();
+        assert!(records.iter().all(|j| !j.preview));
+        let completed: Vec<_> = records.iter().filter(|j| !j.cancelled && j.key.revision == s.revision).collect();
+        let source: Vec<_> = completed.iter().map(|j| playback::ms(j.source_wall)).collect();
+        let service: Vec<_> = completed.iter().map(|j| playback::ms(j.finished - j.started)).collect();
+        let queued: Vec<_> = completed.iter().map(|j| playback::ms(j.started - j.queued)).collect();
+        let resume = bench.play(&s, seq, &mut display, 0.5, FrameRate::FPS_30.tick_of(resume_frame), phase);
+        assert_eq!(resume.preview_jobs, 0);
+        phases.push(json!({
+            "phase":phase, "revision":s.revision, "seek_frames":jumps, "seek_ms":r.seek_samples, "drags":drags,
+            "release_ms":r.release_samples, "distinct_frames_per_drag":r.distinct_per_drag, "drag_steps":r.drag_steps,
+            "resume_frame":resume_frame,"resume_first_motion_ms":resume.first_motion_ms,"resume_preroll_ms":resume.preroll_ms,
+            "completed_scrub_jobs":completed.len(), "cancelled_scrub_jobs":records.iter().filter(|j| j.cancelled).count(),
+            "present_p95_ms":playback::pct(&r.present_ms,0.95), "source_p95_ms":playback::pct(&source,0.95), "service_p95_ms":playback::pct(&service,0.95), "queue_p95_ms":playback::pct(&queued,0.95),
+            "decoded":r.gop.decoded, "decoder_ms_per_sample":r.gop.decode_ms_per_sample(), "gop_seeks":r.gop.seeks
+        }));
+        seeks.extend(r.seek_ms);
+        releases.extend(r.settle_ms);
+        timeouts += r.timeouts;
+        decoded += r.gop.decoded;
+        moving += r.distinct_per_drag.iter().sum::<usize>();
+        steps += r.drag_steps;
+    }
+    let after = filmcraft_codecs::hw::hw_stats();
+    let sessions = after.sessions - hw0.sessions;
+    let frames = after.frames - hw0.frames;
+    assert!(frames > 0 && sessions >= paths.len() as u64);
+    assert_eq!((after.declined - hw0.declined, after.fallbacks - hw0.fallbacks), (0, 0));
+    assert!(s.project.sequence(seq).expect("sequence").video_tracks.iter().all(|t| s.media.offline_status(t.items[0].item).is_none()));
+    let row = json!({
+        "scenario":scenario, "layers":paths.len(), "rep":repetition, "resolution":"half", "draft":false, "fixture_git_blobs":hashes,
+        "refresh_hz":bench.refresh_hz, "workers":bench.server.workers(), "decoded_per_seek":decoded as f64 / 32.0, "backend":filmcraft_codecs::hw::hw_backend(), "hw_frames":frames, "hw_sessions":sessions,
+        "hw_fallbacks":after.fallbacks-hw0.fallbacks,"preview_jobs":0,"cold_first_seek_ms":phases[0]["seek_ms"][0],
+        "seek_p50_ms":playback::pct(&seeks,0.5),"seek_p95_ms":playback::pct(&seeks,0.95),
+        "settle_p50_ms":playback::pct(&releases,0.5),"settle_p95_ms":playback::pct(&releases,0.95),
+        "drag_shown_pct":100.0*moving as f64/steps as f64,"timeouts":timeouts,"load":load,"phases":phases
+    });
+    eprintln!("{scenario} #{repetition}: first click {} ms, {} timeouts", row["cold_first_seek_ms"], timeouts);
+    finish_run(bench, s);
+    row
 }

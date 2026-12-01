@@ -125,7 +125,7 @@ fn orchestrate(args: &[String], o: &Opts) {
         eprintln!("== {name} (load {})", playback::load_avg());
         let output = cmd.stderr(std::process::Stdio::piped()).output().expect("run section");
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        if !output.status.success() && name == "playback" && o.only.as_deref().is_some_and(|f| f.starts_with("gopro-stack")) {
+        if !output.status.success() && matches!(name.as_str(), "playback" | "scrub") && o.only.as_deref().is_some_and(|f| f.starts_with("gopro-stack")) {
             eprintln!("{stderr}");
             std::process::exit(1);
         }

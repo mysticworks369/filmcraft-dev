@@ -21,6 +21,23 @@ presented. A null value means none arrived. `uploaded_mb_per_shown` is undefined
 were on time. The report includes fixture Git blob IDs and the section's peak resident memory.
 The bench prepares no proxies or rendered previews.
 
+### Jumping, dragging and resuming
+
+Run `cargo xtask bench --sections scrub --only gopro-stack --repeat 3 --hw auto`.
+At Half resolution, each fresh stack receives 24 jumps and eight drags. Half the gestures
+run after moving the upper clip two frames later. Each phase ends with one second of
+playback from the last release. The first jump after the move revisits the original release
+frame at the new revision. Each JSON row keeps the cold click, individual seek and release
+times (null on timeout), the number of distinct pictures during each drag, and time from
+Play to first motion including preroll. The scrubber counts a picture once per gesture and
+only when it belongs to the requested revision and the part of the drag already traversed.
+Drag-release timing now uses the last pointer position throughout the scrub section.
+
+For the real Timeline ruler and Program monitor correctness check, run
+`cargo test -p filmcraft-ui-egui --test it stacked_ruler_release_shows_the_edited_picture`.
+It uses two color mattes by default. To exercise the generated 5.3K clips instead, set
+`FILMCRAFT_STACK_FIXTURES` to the absolute path of `target/fixtures/playback` for that command.
+
 ## Interactive builds and redraw work
 
 For interactive editing, build with `cargo build --release -p filmcraft --features whisper` and
