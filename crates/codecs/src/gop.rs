@@ -30,6 +30,8 @@ pub struct GopStats {
     pub decoded: u64,
     /// Decoded frames evicted from the cache.
     pub evicted: u64,
+    /// Wall time acquiring the per-source cache lock at frame lookup, nanoseconds.
+    pub lookup_lock_ns: u64,
     /// Wall time spent inside decoders (`decode` / `flush`), nanoseconds.
     pub decode_ns: u64,
     /// Non-reference samples left out while catching up (frames already late).
@@ -59,6 +61,7 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 static SEEKS: AtomicU64 = AtomicU64::new(0);
 static DECODED: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_LOCK_NS: AtomicU64 = AtomicU64::new(0);
 static DECODE_NS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static DRAFT: AtomicU64 = AtomicU64::new(0);
@@ -85,6 +88,7 @@ pub fn gop_stats() -> GopStats {
         seeks: SEEKS.load(Ordering::Relaxed),
         decoded: DECODED.load(Ordering::Relaxed),
         evicted: EVICTED.load(Ordering::Relaxed),
+        lookup_lock_ns: LOOKUP_LOCK_NS.load(Ordering::Relaxed),
         decode_ns: DECODE_NS.load(Ordering::Relaxed),
         skipped: SKIPPED.load(Ordering::Relaxed),
         draft: DRAFT.load(Ordering::Relaxed),
@@ -101,6 +105,7 @@ impl std::ops::Sub for GopStats {
             seeks: self.seeks - o.seeks,
             decoded: self.decoded - o.decoded,
             evicted: self.evicted - o.evicted,
+            lookup_lock_ns: self.lookup_lock_ns - o.lookup_lock_ns,
             decode_ns: self.decode_ns - o.decode_ns,
             skipped: self.skipped - o.skipped,
             draft: self.draft - o.draft,
@@ -879,7 +884,9 @@ impl GopCache {
         // after the guard on every return path: dropping a decoder can block (a hardware session
         // waits for its frames in flight) and must not hold this cache's lock.
         let mut released: Vec<Box<dyn VideoDecoder>> = Vec::new();
+        let lock_started = Instant::now();
         let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        LOOKUP_LOCK_NS.fetch_add(lock_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _decoding = DecodingGuard::enter(me);
         st.last_used = Instant::now();
         st.pin = want_pts;

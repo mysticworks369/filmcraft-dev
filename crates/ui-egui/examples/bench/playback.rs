@@ -518,7 +518,9 @@ impl Bench {
             }
         };
         for &frame in path.jumps {
+            let before = filmcraft_codecs::gop_stats();
             let elapsed = wait(display, key(frame), Instant::now());
+            rep.seek_work.push(filmcraft_codecs::gop_stats() - before);
             rep.seek_samples.push(elapsed);
             match elapsed {
                 Some(l) => rep.seek_ms.push(l),
@@ -584,6 +586,7 @@ pub struct ScrubPath<'a> {
 pub struct ScrubReport {
     pub seek_ms: Vec<f64>,
     pub seek_samples: Vec<Option<f64>>,
+    pub seek_work: Vec<filmcraft_codecs::GopStats>,
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
     pub distinct_per_drag: Vec<usize>,

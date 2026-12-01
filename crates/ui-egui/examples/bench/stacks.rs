@@ -195,7 +195,20 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
         let queued: Vec<_> = completed.iter().map(|j| playback::ms(j.started - j.queued)).collect();
         let resume = bench.play(&s, seq, &mut display, 0.5, FrameRate::FPS_30.tick_of(resume_frame), phase);
         assert_eq!(resume.preview_jobs, 0);
+        // Process-wide worker time accumulated during each click-to-picture interval.
+        // Concurrent decoder calls can sum to more than the displayed latency.
+        let seek_work: Vec<_> = r
+            .seek_work
+            .iter()
+            .map(|g| {
+                json!({
+                    "lookup_lock_ns": g.lookup_lock_ns, "decode_ns": g.decode_ns,
+                    "samples": g.decoded, "cache_hits": g.hits, "cache_misses": g.misses, "decoder_restarts": g.seeks
+                })
+            })
+            .collect();
         phases.push(json!({
+            "seek_work":seek_work,
             "phase":phase, "revision":s.revision, "seek_frames":jumps, "seek_ms":r.seek_samples, "drags":drags,
             "release_ms":r.release_samples, "distinct_frames_per_drag":r.distinct_per_drag, "drag_steps":r.drag_steps,
             "resume_frame":resume_frame,"resume_first_motion_ms":resume.first_motion_ms,"resume_preroll_ms":resume.preroll_ms,
