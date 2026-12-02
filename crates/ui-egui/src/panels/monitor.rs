@@ -107,13 +107,7 @@ fn draw_picture(app: &mut FilmcraftApp, ui: &mut egui::Ui, which: Which, mv: &cr
     // finishing (kept running by `schedule_playback`) are above it
     let back = crate::frames::Lookback { frames: app.frames.plan_lookback(key.target, rate.as_f64()), dir: dir.unwrap_or(1) };
     let (shown, on_screen) = if use_gpu {
-        let found = app
-            .frames
-            .get_plan(&key)
-            .map(|p| (key, p))
-            .or_else(|| app.frames.nearest_plan(key, back))
-            .or_else(|| asked.iter().find_map(|k| app.frames.get_plan(k).map(|p| (*k, p))))
-            .or_else(|| playing_recent(app, key, dir).and_then(|k| app.frames.get_plan(&k).map(|p| (k, p))));
+        let found = app.frames.monitor_plan(key, back, &asked).or_else(|| playing_recent(app, key, dir).and_then(|k| app.frames.get_plan(&k).map(|p| (k, p))));
         match found {
             Some((k, plan)) => (app.gpu_present(k, &plan).map(|(id, _)| id), Some(k)),
             None => (app.gpu.as_ref().and_then(|g| g.texture), app.gpu.as_ref().and_then(|g| g.last_key)),
@@ -588,11 +582,6 @@ fn controls_row(
     (bar, zoom_bar)
 }
 
-/// How many of a paused monitor's latest requests are remembered ([`asked_before`]): about a
-/// second of refreshes, so a frame that took several refreshes to render is still known when it
-/// is ready.
-const ASKED_KEYS: usize = 64;
-
 /// Note that the monitor `prefix` asks for `key`, and return the frames it asked for on the passes
 /// before, newest first: the stand-ins for `key` while it renders.
 ///
@@ -602,19 +591,7 @@ const ASKED_KEYS: usize = 64;
 /// mouse rests. Playback has its own schedule and remembers nothing (what was on screen before
 /// Play is no stand-in for where it stopped).
 pub(crate) fn asked_before(app: &mut FilmcraftApp, prefix: &str, key: FrameKey, playing: bool) -> Vec<FrameKey> {
-    let asked = app.monitor_asked.entry(prefix.to_string()).or_default();
-    if playing {
-        asked.clear();
-        return Vec::new();
-    }
-    // another sequence or clip: its pictures are not this one's
-    asked.retain(|k| k.target == key.target && *k != key);
-    let before: Vec<FrameKey> = asked.iter().rev().copied().collect();
-    asked.push_back(key);
-    while asked.len() > ASKED_KEYS {
-        asked.pop_front();
-    }
-    before
+    crate::frames::previous_monitor_requests(app.monitor_asked.entry(prefix.to_string()).or_default(), key, playing)
 }
 
 /// 1 when playing forward, -1 backward.

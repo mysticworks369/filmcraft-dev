@@ -113,9 +113,17 @@ pub fn build_sequence_fx(
 
 // ------------------------------------------------------------------------------------ display
 
+#[derive(Clone, Copy)]
+enum DragSelection {
+    Editor,
+    Directional,
+}
+
 /// The UI side of a monitor: presents the frame it gets (GPU composite or texture conversion)
 /// and times that work, as `gpu_present` / `texture_for` do in the app.
 pub struct Display {
+    drag_selection: Option<(DragSelection, i64, i64, f64)>,
+    asked: std::collections::VecDeque<FrameKey>,
     gpu: Option<(filmcraft_gpu::GpuCompositor, eframe::wgpu::Device)>,
     last: Option<FrameKey>,
     present: Vec<Duration>,
@@ -136,7 +144,7 @@ impl Display {
         } else {
             None
         };
-        Self { gpu, last: None, present: Vec::new(), ui_cpu: Duration::ZERO, uploaded: 0 }
+        Self { gpu, drag_selection: None, asked: Default::default(), last: None, present: Vec::new(), ui_cpu: Duration::ZERO, uploaded: 0 }
     }
 
     fn pixel_hash(&self) -> String {
@@ -166,9 +174,29 @@ impl Display {
         let exact;
         let mut presented = false;
         if let Some((comp, dev)) = self.gpu.as_mut() {
-            let plan = server.get_plan(&key).map(|p| (key, p));
-            exact = plan.is_some();
-            if let Some((k, plan)) = plan.or_else(|| server.nearest_plan(key, Lookback::backward(6)))
+            let selected = if let Some((policy, dir, anchor, fps)) = self.drag_selection {
+                let asked = filmcraft_ui_egui::frames::previous_monitor_requests(&mut self.asked, key, false);
+                match policy {
+                    DragSelection::Editor => server.monitor_plan(key, Lookback::backward(server.plan_lookback(key.target, fps)), &asked),
+                    DragSelection::Directional => {
+                        // Only positions already traversed on this drag, nearest to the pointer first.
+                        let lo = anchor.min(key.frame);
+                        let hi = anchor.max(key.frame);
+                        std::iter::once(key)
+                            .chain(asked)
+                            .filter(|k| {
+                                *k == FrameKey { frame: k.frame, ..key }
+                                    && (lo..=hi).contains(&k.frame)
+                                    && self.last.is_none_or(|old| (k.frame - old.frame) * dir >= 0)
+                            })
+                            .find_map(|k| server.get_plan(&k).map(|p| (k, p)))
+                    }
+                }
+            } else {
+                server.monitor_plan(key, Lookback::backward(6), &[])
+            };
+            exact = selected.as_ref().is_some_and(|(k, _)| *k == key);
+            if let Some((k, plan)) = selected
                 && self.last != Some(k)
             {
                 let before = comp.uploaded_bytes;
@@ -551,7 +579,18 @@ impl Bench {
                 None => rep.timeouts += 1,
             }
         }
+        let monitor_probe = std::env::var("FILMCRAFT_MONITOR_SELECTION").ok();
         for &(from, to) in path.drags {
+            display.asked.clear();
+            display.drag_selection = monitor_probe
+                .as_deref()
+                .and_then(|mode| match mode {
+                    "editor" => Some(DragSelection::Editor),
+                    "directional" => Some(DragSelection::Directional),
+                    "legacy" => None,
+                    _ => panic!("unknown monitor selection mode"),
+                })
+                .map(|mode| (mode, (to - from).signum(), from, rate.as_f64()));
             let mut seen = std::collections::BTreeSet::new();
             let mut previous = display.last;
             #[cfg(feature = "layer-probe")]
@@ -562,6 +601,7 @@ impl Bench {
                 #[cfg(feature = "layer-probe")]
                 requests.push((frame, Instant::now()));
                 self.server.request(wanted, rate.tick_of(frame), scale, &project, 0);
+                let lookup = Instant::now();
                 if display.refresh(&self.server, wanted) {
                     rep.drag_shown += 1;
                 }
@@ -572,12 +612,16 @@ impl Bench {
                 {
                     seen.insert(shown.frame);
                 }
+                if monitor_probe.is_some() {
+                    rep.selections.push((frame, lookup, Instant::now(), display.last.map(|k| k.frame)));
+                }
                 previous = display.last;
                 rep.drag_steps += 1;
                 std::thread::sleep(period);
             }
             #[cfg(feature = "layer-probe")]
             rep.drag_requests.push(requests);
+            display.drag_selection = None;
             rep.distinct_per_drag.push(seen.len());
             let elapsed = wait(display, key(to), Instant::now());
             rep.release_samples.push(elapsed);
@@ -627,6 +671,7 @@ pub struct ScrubReport {
     pub release_hashes: Vec<String>,
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
+    pub selections: Vec<(i64, Instant, Instant, Option<i64>)>,
     pub distinct_per_drag: Vec<usize>,
     #[cfg(feature = "layer-probe")]
     pub drag_requests: Vec<Vec<(i64, Instant)>>,

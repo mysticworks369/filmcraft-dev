@@ -270,6 +270,8 @@ pub struct JobRecord {
     pub source_wall: Duration,
     pub source_cpu: Duration,
     #[cfg(feature = "layer-probe")]
+    pub plan_ready: Option<Instant>,
+    #[cfg(feature = "layer-probe")]
     pub layer_batch_start: Option<Instant>,
     #[cfg(feature = "layer-probe")]
     pub layer_spans: [Option<(ItemId, Duration, Duration)>; 3],
@@ -584,6 +586,22 @@ pub struct Lookback {
     pub dir: i64,
 }
 
+/// Recently requested paused-monitor keys, most recent first.
+pub fn previous_monitor_requests(asked: &mut VecDeque<FrameKey>, key: FrameKey, playing: bool) -> Vec<FrameKey> {
+    if playing {
+        asked.clear();
+        return Vec::new();
+    }
+    // another sequence or clip: its pictures are not this one's
+    asked.retain(|k| k.target == key.target && *k != key);
+    let before: Vec<FrameKey> = asked.iter().rev().copied().collect();
+    asked.push_back(key);
+    while asked.len() > 64 {
+        asked.pop_front();
+    }
+    before
+}
+
 impl Lookback {
     /// Looking back towards earlier frames (paused, forward playback, the reference frame).
     pub fn backward(frames: i64) -> Self {
@@ -748,6 +766,11 @@ impl FrameServer {
             Target::SequencePlan(..) => self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(k),
             _ => self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(k),
         }
+    }
+
+    /// The GPU monitor's exact, near, then previously requested plan.
+    pub fn monitor_plan(&self, key: FrameKey, back: Lookback, asked: &[FrameKey]) -> Option<(FrameKey, Arc<GpuPlan>)> {
+        self.get_plan(&key).map(|p| (key, p)).or_else(|| self.nearest_plan(key, back)).or_else(|| asked.iter().find_map(|k| self.get_plan(k).map(|p| (*k, p))))
     }
 
     /// Nearest cached plan at or before `frame`.
@@ -1301,6 +1324,8 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     // A job whose media bytes were still loading (web) rendered with missing layers: like a
     // cancelled one, its result is not cached (the caller retries it).
     let _ = filmcraft_media::pending::take();
+    #[cfg(feature = "layer-probe")]
+    let mut plan_ready = None;
     let mut loading = false;
     let preview = filmcraft_media::cancel::with_cancel(&job.cancel, || {
         filmcraft_media::cancel::with_catch_up(job.catch_up, || {
@@ -1312,7 +1337,12 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
-                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, GpuPlan { plan, prepared });
+                            let mut plans = sh.plans.lock().unwrap_or_else(PoisonError::into_inner);
+                            plans.insert(job.key, GpuPlan { plan, prepared });
+                            #[cfg(feature = "layer-probe")]
+                            if profiling {
+                                plan_ready = Some(Instant::now());
+                            }
                         }
                         pv
                     } else {
@@ -1371,6 +1401,8 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
             cpu: thread_cpu_time().unwrap_or_default().saturating_sub(cpu0),
             source_wall,
             source_cpu,
+            #[cfg(feature = "layer-probe")]
+            plan_ready,
             #[cfg(feature = "layer-probe")]
             layer_batch_start: layer_probe::BATCH_START.get(),
             #[cfg(feature = "layer-probe")]

@@ -144,7 +144,7 @@ pub(super) fn measure_scrub(opts: &Opts, filter: &str) -> Vec<Value> {
         return varied_releases(opts.repeat, filter);
     }
     #[cfg(feature = "layer-probe")]
-    if filter == "gopro-stack2-varied-release" {
+    if matches!(filter, "gopro-stack2-varied-release" | "gopro-stack2-monitor-selection") {
         return varied_releases(opts.repeat, filter);
     }
     let mut rows = Vec::new();
@@ -307,6 +307,9 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 if scenario == "gopro-stack2-reverse-trace" && !matches!(frame, 118 | 178) {
                     continue;
                 }
+                if scenario == "gopro-stack2-monitor-selection" && !matches!(frame, 118 | 178) {
+                    continue;
+                }
                 let from = frame - direction * 23;
                 let (s, seq) = session(&paths);
                 let bench = sections::new_bench(&s, 1.0);
@@ -337,6 +340,25 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                         })
                     })
                     .collect();
+                let monitor_trace = if scenario == "gopro-stack2-monitor-selection" {
+                    let start = phase.drag_requests[0][0].1;
+                    let stamp = |t: Instant| if t >= start { playback::ms(t - start) } else { -playback::ms(start - t) };
+                    let jobs:Vec<_> = bench.server.take_records().into_iter().map(|j|json!({
+                        "frame":j.key.frame,"queued_ms":stamp(j.queued),"started_ms":stamp(j.started),"plan_ready_ms":j.plan_ready.map(stamp),"cancelled":j.cancelled
+                    })).collect();
+                    let steps: Vec<_> = phase
+                        .selections
+                        .iter()
+                        .map(|(wanted, a, b, shown)| {
+                            json!({
+                                "wanted":wanted,"lookup_ms":stamp(*a),"presented_ms":stamp(*b),"shown":shown
+                            })
+                        })
+                        .collect();
+                    Some(json!({"jobs":jobs,"steps":steps}))
+                } else {
+                    None
+                };
                 let key = FrameKey { target: display.target(seq), frame, size: 500, revision: s.revision, draft: false };
                 let rate = FrameRate::FPS_30;
                 let ready = bench.server.preroll_ready(key, 1.0, 239);
@@ -358,6 +380,9 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 #[cfg(feature = "reverse-trace")]
                 if let Some(row) = results.last_mut() {
                     row["source_trace"] = json!(trace);
+                }
+                if let (Some(row), Some(trace)) = (results.last_mut(), monitor_trace) {
+                    row["monitor_trace"] = trace;
                 }
                 finish_run(bench, s);
             }
