@@ -373,6 +373,8 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 } else {
                     None
                 };
+                #[cfg(feature = "reverse-trace")]
+                let release_decoders = filmcraft_codecs::gop::live_decoders();
                 let key = FrameKey { target: display.target(seq), frame, size: 500, revision: s.revision, draft: false };
                 let rate = FrameRate::FPS_30;
                 let ready = bench.server.preroll_ready(key, 1.0, 239);
@@ -395,6 +397,7 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 if let Some(row) = results.last_mut() {
                     row["source_trace"] = json!(trace);
                     if predecode {
+                        row["release_decoders"] = json!(release_decoders);
                         row["peak_source_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
                         row["boundary"] = json!(boundary);
                         row["turned"] = json!(reverse_course);

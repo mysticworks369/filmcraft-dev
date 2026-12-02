@@ -85,6 +85,8 @@ pub struct Mp4Source {
     file: Mp4File,
     vtrack: Option<usize>,
     video: GopCache,
+    #[cfg(feature = "reverse-trace")]
+    previous_group: Option<(std::sync::OnceLock<usize>, GopCache)>,
     /// Look frames up by the start of their frame: the video track's timestamp unit is half a frame
     /// or longer and its samples sit on the nominal frame grid ([`crate::gop::snap_coarse_units`]).
     snap: bool,
@@ -407,11 +409,35 @@ impl Mp4Source {
             let t = &file.tracks[i];
             crate::gop::snap_coarse_units(t.samples.iter().map(|s| s.pts.saturating_add(t.edit_offset)), 1, i64::from(t.timescale), v.frame_rate)
         });
-        Ok(Self { info, bytes, file, vtrack, video: GopCache::new(explicit_color).with_rotation(rotation).with_crop(aperture), snap, audios })
+        let cache = || GopCache::new(explicit_color).with_rotation(rotation).with_crop(aperture);
+        Ok(Self {
+            info,
+            bytes,
+            file,
+            vtrack,
+            video: cache(),
+            #[cfg(feature = "reverse-trace")]
+            previous_group: (std::env::var("FILMCRAFT_SEPARATE_GOP").as_deref() == Ok("1")).then(|| (Default::default(), cache())),
+            snap,
+            audios,
+        })
     }
 
     fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
         self.file.read_sample(&self.bytes, track, i).map_err(|e| CodecError::Container(e.to_string()))
+    }
+
+    fn video_cache(&self, _samples: &Mp4Video<'_>, _target: i64) -> &GopCache {
+        #[cfg(feature = "reverse-trace")]
+        if let Some((anchor, previous)) = &self.previous_group
+            && let Some(index) = _samples.sample_at(_target)
+        {
+            let sync = crate::gop::decode_start(_samples, index);
+            if sync < *anchor.get_or_init(|| sync) {
+                return previous;
+            }
+        }
+        &self.video
     }
 
     fn video_at(&self, t: Tick) -> crate::Result<Arc<VideoFrame>> {
@@ -420,7 +446,9 @@ impl Mp4Source {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let at = |t: Tick| crate::gop::lookup_time(t, 1, ts, rate, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| at(t - m));
-        self.video.frame_late(&Mp4Video { src: self, track: ti }, at(t), late)
+        let samples = Mp4Video { src: self, track: ti };
+        let target = at(t);
+        self.video_cache(&samples, target).frame_late(&samples, target, late)
     }
 
     /// Decoded packet `i` of audio stream `a` (`ainfo` is its `AudioStreamInfo`; `st` its decoder state).
@@ -519,7 +547,9 @@ impl MediaSource for Mp4Source {
         let rate = self.info.video.as_ref().map(|v| v.frame_rate).unwrap_or_default();
         let at = |t: Tick| crate::gop::lookup_time(t, 1, ts, rate, self.snap);
         let late = filmcraft_media::cancel::catch_up().map(|m| at(t - m));
-        Ok(self.video.frame_late_unturned(&Mp4Video { src: self, track: ti }, at(t), late)?)
+        let samples = Mp4Video { src: self, track: ti };
+        let target = at(t);
+        Ok(self.video_cache(&samples, target).frame_late_unturned(&samples, target, late)?)
     }
 
     fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
