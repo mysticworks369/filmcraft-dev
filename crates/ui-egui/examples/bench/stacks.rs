@@ -208,7 +208,7 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
             })
             .collect();
         phases.push(json!({
-            "seek_work":seek_work,
+            "seek_work":seek_work, "seek_pixel_hashes":r.seek_pixel_hashes,
             "phase":phase, "revision":s.revision, "seek_frames":jumps, "seek_ms":r.seek_samples, "drags":drags,
             "release_ms":r.release_samples, "distinct_frames_per_drag":r.distinct_per_drag, "drag_steps":r.drag_steps,
             "resume_frame":resume_frame,"resume_first_motion_ms":resume.first_motion_ms,"resume_preroll_ms":resume.preroll_ms,

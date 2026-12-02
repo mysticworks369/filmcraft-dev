@@ -376,6 +376,12 @@ impl NalStreamInfo {
     /// As the software decoder's [`crate::VideoDecoder::is_random_access`] for this stream
     /// (length-prefixed samples: unknown, the container's sync flags are trusted).
     pub fn is_random_access(&self, _sample: &[u8]) -> Option<bool> {
+        // The probe requires positive evidence for an optional restart. Ordinary
+        // seeks accept both Some(true) and None for a container sync sample.
+        #[cfg(feature = "seek-probe")]
+        if matches!(self.codec, NalCodec::Hevc) && self.is_irap(_sample) {
+            return Some(true);
+        }
         None
     }
 

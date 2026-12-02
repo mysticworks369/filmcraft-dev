@@ -517,11 +517,22 @@ impl Bench {
                 std::thread::sleep(period);
             }
         };
+        let verify_pixels = std::env::var_os("FILMCRAFT_SEEK_VERIFY_PIXELS").is_some();
         for &frame in path.jumps {
             let before = filmcraft_codecs::gop_stats();
             let elapsed = wait(display, key(frame), Instant::now());
             rep.seek_work.push(filmcraft_codecs::gop_stats() - before);
             rep.seek_samples.push(elapsed);
+            if verify_pixels {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                assert!(elapsed.is_some(), "cannot verify a timed-out seek");
+                let (comp, _) = display.gpu.as_ref().expect("GPU seek comparison");
+                let output = comp.read_output().expect("read displayed GPU pixels");
+                assert!(!output.2.is_empty());
+                let mut hash = DefaultHasher::new();
+                output.hash(&mut hash);
+                rep.seek_pixel_hashes.push(format!("{:016x}", hash.finish()));
+            }
             match elapsed {
                 Some(l) => rep.seek_ms.push(l),
                 None => rep.timeouts += 1,
@@ -587,6 +598,7 @@ pub struct ScrubReport {
     pub seek_ms: Vec<f64>,
     pub seek_samples: Vec<Option<f64>>,
     pub seek_work: Vec<filmcraft_codecs::GopStats>,
+    pub seek_pixel_hashes: Vec<String>,
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
     pub distinct_per_drag: Vec<usize>,

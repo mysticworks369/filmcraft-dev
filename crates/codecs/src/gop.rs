@@ -942,9 +942,30 @@ impl GopCache {
         // playback wants those frames anyway.
         let near = st.next <= key && key - st.next <= CONTINUE_THROUGH;
         let continuing = running && (st.next > key || near) && (i >= st.next || (st.start <= i && want_pts > st.out_max));
+        let mut restart = None;
         if !continuing {
+            restart = Some(random_access_at_or_before(s, key, |data| st.decoder.as_ref().and_then(|d| d.is_random_access(data)))?);
+        }
+        #[cfg(feature = "seek-probe")]
+        if continuing && st.next < key && std::env::var_os("FILMCRAFT_SEEK_RESTART").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            // A container sync flag alone is insufficient. Preserve the running decoder
+            // if the safe entry point would repeat samples or the optional probe fails.
+            let mut verified = false;
+            let safe = random_access_at_or_before(s, key, |data| {
+                let verdict = st.decoder.as_ref().and_then(|d| d.is_random_access(data));
+                verified = verdict == Some(true);
+                verdict
+            });
+            if let Ok(safe) = safe
+                && verified
+                && safe > st.next
+            {
+                restart = Some(safe);
+            }
+        }
+        if let Some(start) = restart {
+            key = start;
             SEEKS.fetch_add(1, Ordering::Relaxed);
-            key = random_access_at_or_before(s, key, |data| st.decoder.as_ref().and_then(|d| d.is_random_access(data)))?;
             if let Some(d) = st.decoder.as_mut() {
                 d.reset();
             }

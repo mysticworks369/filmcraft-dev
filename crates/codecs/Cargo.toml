@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Opt-in A/B experiment for forward seeks across a sync sample.
+seek-probe = []
+
 [dependencies]
 craft-y4m = { workspace = true }
 craft-audio = { workspace = true }
