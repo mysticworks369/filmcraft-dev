@@ -23,6 +23,18 @@ pub(super) fn next_cache() -> usize {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+static PLAY_ON_PREVIOUS: AtomicBool = AtomicBool::new(false);
+
+/// Route the playback benchmark's requests to the decoder warmed before release.
+pub fn start_playback(use_previous: bool) {
+    start();
+    PLAY_ON_PREVIOUS.store(use_previous, Ordering::Release);
+}
+
+pub(crate) fn play_on_previous() -> bool {
+    PLAY_ON_PREVIOUS.load(Ordering::Acquire)
+}
+
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn observe_bytes(bytes: usize) {
@@ -42,6 +54,7 @@ pub fn start() {
 }
 
 pub fn finish() -> Vec<Record> {
+    PLAY_ON_PREVIOUS.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     std::mem::take(&mut *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner))
 }

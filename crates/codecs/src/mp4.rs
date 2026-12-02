@@ -442,7 +442,7 @@ impl Mp4Source {
             && let Some(index) = _samples.sample_at(_target)
         {
             let sync = crate::gop::decode_start(_samples, index);
-            if sync < *anchor.get_or_init(|| sync) {
+            if sync < *anchor.get_or_init(|| sync) || crate::gop::reverse_trace::play_on_previous() {
                 return previous;
             }
         }

@@ -379,7 +379,27 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 let rate = FrameRate::FPS_30;
                 let ready = bench.server.preroll_ready(key, 1.0, 239);
                 let following_ready: Vec<_> = (1..=4).map(|n| bench.server.is_ready(&FrameKey { frame: frame + n, ..key })).collect();
+                #[cfg(feature = "reverse-trace")]
+                let release_peak = filmcraft_codecs::gop::reverse_trace::peak_bytes();
+                #[cfg(feature = "reverse-trace")]
+                let handoff = predecode.then(|| std::env::var("FILMCRAFT_PLAYBACK_HANDOFF").ok()).flatten();
+                #[cfg(feature = "reverse-trace")]
+                if let Some(mode) = &handoff {
+                    filmcraft_codecs::gop::reverse_trace::start_playback(mode == "warm" && frame < boundary);
+                }
                 let play = bench.play(&s, seq, &mut display, 0.5, rate.tick_of(frame), scenario);
+                #[cfg(feature = "reverse-trace")]
+                let play_trace = handoff.map(|_| {
+                    filmcraft_codecs::gop::reverse_trace::finish()
+                        .into_iter()
+                        .map(|r| {
+                            json!({
+                                "cache":r.cache, "target_pts":r.target_pts, "restart_pts":r.restart_pts,
+                                "hit":r.cached_pts.contains(&r.target_pts), "fed":r.fed_pts.len()
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
                 let after = filmcraft_codecs::hw::hw_stats();
                 assert!(after.frames > before.frames && after.sessions - before.sessions >= 2);
                 assert_eq!((after.fallbacks - before.fallbacks, after.declined - before.declined, play.preview_jobs, play.overlapping_batches), (0, 0, 0, 0));
@@ -398,7 +418,11 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                     row["source_trace"] = json!(trace);
                     if predecode {
                         row["release_decoders"] = json!(release_decoders);
-                        row["peak_source_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
+                        row["peak_source_bytes"] = json!(release_peak);
+                        if let Some(trace) = play_trace {
+                            row["playback_source_trace"] = json!(trace);
+                            row["playback_peak_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
+                        }
                         row["boundary"] = json!(boundary);
                         row["turned"] = json!(reverse_course);
                     }
