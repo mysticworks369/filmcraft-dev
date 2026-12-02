@@ -139,6 +139,10 @@ fn checked_fixtures(count: usize) -> (Vec<PathBuf>, Vec<String>) {
 
 pub(super) fn measure_scrub(opts: &Opts, filter: &str) -> Vec<Value> {
     assert!(opts.gpu && opts.hw == "auto" && !opts.quick && opts.repeat > 0, "live scrub requires GPU, hardware and full-length sources");
+    #[cfg(feature = "layer-probe")]
+    if filter == "gopro-stack2-varied-release" {
+        return varied_releases(opts.repeat, filter);
+    }
     let mut rows = Vec::new();
     for layers in 2..=4 {
         let scenario = format!("gopro-stack{layers}-scrub");
@@ -280,4 +284,58 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
     eprintln!("{scenario} #{repetition}: first click {} ms, {} timeouts", row["cold_first_seek_ms"], timeouts);
     finish_run(bench, s);
     row
+}
+
+/// Approach the same presentation frame from either side with fresh monitor and source caches.
+/// The generated HEVC sources have sync samples every 60 presentation frames.
+#[cfg(feature = "layer-probe")]
+fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
+    use filmcraft_ui_egui::frames::FrameKey;
+    assert!(std::env::var_os("FILMCRAFT_RESUME_PROBE").is_some());
+    assert!(std::env::var_os("FILMCRAFT_SEEK_VERIFY_PIXELS").is_some());
+    let (paths, hashes) = checked_fixtures(2);
+    let mut results = Vec::new();
+    for rep in 1..=repeat {
+        for (index, frame) in [62, 150, 118, 122, 90, 178].into_iter().enumerate() {
+            for step in [1, -1] {
+                let direction = if index % 2 == 0 { step } else { -step };
+                let from = frame - direction * 23;
+                let (s, seq) = session(&paths);
+                let bench = sections::new_bench(&s, 1.0);
+                let mut display = playback::Display::new(true);
+                assert!(display.gpu_available());
+                assert_eq!(s.media.open_sources(), 0);
+                assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
+                let before = filmcraft_codecs::hw::hw_stats();
+                let phase = bench.scrub_path(
+                    &s,
+                    seq,
+                    &mut display,
+                    0.5,
+                    playback::ScrubPath { jumps: &[from], drags: &[(from, frame)], timeout: Duration::from_secs(8) },
+                );
+                assert_eq!((phase.timeouts, phase.drag_steps, phase.release_hashes.len()), (0, 24, 1));
+                let key = FrameKey { target: display.target(seq), frame, size: 500, revision: s.revision, draft: false };
+                let rate = FrameRate::FPS_30;
+                let ready = bench.server.preroll_ready(key, 1.0, 239);
+                let following_ready: Vec<_> = (1..=4).map(|n| bench.server.is_ready(&FrameKey { frame: frame + n, ..key })).collect();
+                let play = bench.play(&s, seq, &mut display, 0.5, rate.tick_of(frame), scenario);
+                let after = filmcraft_codecs::hw::hw_stats();
+                assert!(after.frames > before.frames && after.sessions - before.sessions >= 2);
+                assert_eq!((after.fallbacks - before.fallbacks, after.declined - before.declined, play.preview_jobs, play.overlapping_batches), (0, 0, 0, 0));
+                assert!(play.playback_batches > 0 && play.exact_slots.len() == 30 && play.exact_slots[0]);
+                assert!(s.project.sequence(seq).expect("sequence").video_tracks.iter().all(|t| s.media.offline_status(t.items[0].item).is_none()));
+                results.push(json!({
+                    "scenario":scenario, "rep":rep, "from":from, "release_frame":frame, "sync_offset":frame%60,
+                    "direction":direction, "fixture_git_blobs":hashes, "release_ms":phase.release_samples[0],
+                    "pixel_hash":phase.release_hashes[0], "anchor_hash":phase.seek_pixel_hashes[0],
+                    "drag_shown":phase.distinct_per_drag[0], "preroll_ready_at_release":ready, "following_monitor_frames_ready":following_ready,
+                    "preroll_ms":play.preroll_ms, "first_motion_ms":play.first_motion_ms.expect("resume showed motion"),
+                    "exact_slots":play.exact_slots, "serial_playback_batches":play.playback_batches, "hw_frames":after.frames-before.frames
+                }));
+                finish_run(bench, s);
+            }
+        }
+    }
+    results
 }

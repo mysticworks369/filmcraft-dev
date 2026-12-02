@@ -153,7 +153,7 @@ impl Display {
         self.gpu.is_some()
     }
 
-    fn target(&self, seq: ItemId) -> Target {
+    pub(super) fn target(&self, seq: ItemId) -> Target {
         match &self.gpu {
             Some((c, _)) => Target::SequencePlan(seq, c.caps()),
             None => Target::Sequence(seq),
