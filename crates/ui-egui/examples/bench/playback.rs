@@ -614,13 +614,14 @@ impl Bench {
                 .map(|n| from + (turn - from).signum() * n as i64)
                 .chain((1..=turn.abs_diff(to)).map(|n| turn + (to - turn).signum() * n as i64));
             for frame in points {
+                let backward = frame < prior;
                 if let Some(p) = probe {
                     if frame > prior
                         && let Some(k) = speculative.take()
                     {
                         self.server.retain_jobs(|q| *q != k, |q| *q != k);
                     }
-                    if p.enable && frame < prior && frame == p.boundary + 12 {
+                    if p.mode == BoundaryMode::Continuous && backward && frame == p.boundary + 12 {
                         let predicted = key(p.boundary - 1);
                         self.server.request_in_view(predicted, rate.tick_of(predicted.frame), scale, &project, 1);
                         speculative = Some(predicted);
@@ -647,7 +648,22 @@ impl Bench {
                 }
                 previous = display.last;
                 rep.drag_steps += 1;
-                std::thread::sleep(period);
+                if let Some(p) = probe.filter(|p| p.mode == BoundaryMode::Sliced && backward && (p.boundary..=p.boundary + 12).contains(&frame)) {
+                    let deadline = Instant::now() + period;
+                    while Instant::now() < deadline && !self.server.is_ready(&wanted) {
+                        std::thread::sleep(Duration::from_micros(500).min(deadline.saturating_duration_since(Instant::now())));
+                    }
+                    let predicted = key(p.boundary - 1);
+                    if Instant::now() < deadline && self.server.is_ready(&wanted) && !self.server.is_ready(&predicted) {
+                        self.server.request_in_view(predicted, rate.tick_of(predicted.frame), scale, &project, 1);
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                        self.server.retain_jobs(|q| *q != predicted, |q| *q != predicted);
+                    } else {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                } else {
+                    std::thread::sleep(period);
+                }
             }
             #[cfg(feature = "layer-probe")]
             rep.drag_requests.push(requests);
@@ -686,10 +702,17 @@ pub struct ScrubPlan {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum BoundaryMode {
+    Control,
+    Continuous,
+    Sliced,
+}
+
 #[derive(Clone, Copy)]
 pub struct BoundaryProbe {
     pub boundary: i64,
-    pub enable: bool,
+    pub mode: BoundaryMode,
     pub reverse_course: bool,
 }
 

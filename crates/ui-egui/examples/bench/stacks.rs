@@ -315,8 +315,15 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 let reverse_course = predecode && direction > 0;
                 let from = if predecode { boundary + 21 } else { endpoint - direction * 23 };
                 let frame = if reverse_course { boundary + 14 } else { endpoint };
-                let probe =
-                    predecode.then(|| playback::BoundaryProbe { boundary, reverse_course, enable: std::env::var("FILMCRAFT_PREDECODE").as_deref() == Ok("1") });
+                let probe = predecode.then(|| playback::BoundaryProbe {
+                    boundary,
+                    reverse_course,
+                    mode: match std::env::var("FILMCRAFT_PREDECODE").as_deref() {
+                        Ok("1") => playback::BoundaryMode::Continuous,
+                        Ok("sliced") => playback::BoundaryMode::Sliced,
+                        _ => playback::BoundaryMode::Control,
+                    },
+                });
                 let (s, seq) = session(&paths);
                 let bench = sections::new_bench(&s, 1.0);
                 let mut display = playback::Display::new(true);
