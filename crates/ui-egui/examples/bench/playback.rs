@@ -540,6 +540,18 @@ impl Bench {
     }
 
     pub fn scrub_path(&self, s: &Session, seq: ItemId, display: &mut Display, scale: f32, path: ScrubPath<'_>) -> ScrubReport {
+        self.scrub_with_boundary(s, seq, display, scale, path, None)
+    }
+
+    pub fn scrub_with_boundary(
+        &self,
+        s: &Session,
+        seq: ItemId,
+        display: &mut Display,
+        scale: f32,
+        path: ScrubPath<'_>,
+        probe: Option<BoundaryProbe>,
+    ) -> ScrubReport {
         display.present.clear();
         let rate = s.project.sequence(seq).expect("sequence").settings.frame_rate;
         let project = s.project.clone();
@@ -595,8 +607,26 @@ impl Bench {
             let mut previous = display.last;
             #[cfg(feature = "layer-probe")]
             let mut requests = Vec::new();
-            for step in 0..=from.abs_diff(to) {
-                let frame = from + (to - from).signum() * step as i64;
+            let mut prior = from;
+            let mut speculative = None;
+            let turn = probe.filter(|p| p.reverse_course).map(|p| p.boundary + 6).unwrap_or(to);
+            let points = (0..=from.abs_diff(turn))
+                .map(|n| from + (turn - from).signum() * n as i64)
+                .chain((1..=turn.abs_diff(to)).map(|n| turn + (to - turn).signum() * n as i64));
+            for frame in points {
+                if let Some(p) = probe {
+                    if frame > prior
+                        && let Some(k) = speculative.take()
+                    {
+                        self.server.retain_jobs(|q| *q != k, |q| *q != k);
+                    }
+                    if p.enable && frame < prior && frame == p.boundary + 12 {
+                        let predicted = key(p.boundary - 1);
+                        self.server.request_in_view(predicted, rate.tick_of(predicted.frame), scale, &project, 1);
+                        speculative = Some(predicted);
+                    }
+                }
+                prior = frame;
                 let wanted = key(frame);
                 #[cfg(feature = "layer-probe")]
                 requests.push((frame, Instant::now()));
@@ -623,7 +653,9 @@ impl Bench {
             rep.drag_requests.push(requests);
             display.drag_selection = None;
             rep.distinct_per_drag.push(seen.len());
-            let elapsed = wait(display, key(to), Instant::now());
+            let stop = Instant::now();
+            rep.release_start = Some(stop);
+            let elapsed = wait(display, key(to), stop);
             rep.release_samples.push(elapsed);
             if verify_pixels && std::env::var_os("FILMCRAFT_RESUME_PROBE").is_some() {
                 assert!(elapsed.is_some() && display.last == Some(key(to)));
@@ -654,6 +686,13 @@ pub struct ScrubPlan {
     pub timeout: Duration,
 }
 
+#[derive(Clone, Copy)]
+pub struct BoundaryProbe {
+    pub boundary: i64,
+    pub enable: bool,
+    pub reverse_course: bool,
+}
+
 pub struct ScrubPath<'a> {
     pub jumps: &'a [i64],
     /// Inclusive endpoints, in pointer order.
@@ -669,6 +708,7 @@ pub struct ScrubReport {
     pub seek_work: Vec<filmcraft_codecs::GopStats>,
     pub seek_pixel_hashes: Vec<String>,
     pub release_hashes: Vec<String>,
+    pub release_start: Option<Instant>,
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
     pub selections: Vec<(i64, Instant, Instant, Option<i64>)>,

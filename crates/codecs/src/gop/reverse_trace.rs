@@ -23,7 +23,20 @@ pub(super) fn next_cache() -> usize {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn observe_bytes(bytes: usize) {
+    if ACTIVE.load(Ordering::Relaxed) {
+        PEAK_BYTES.fetch_max(bytes, Ordering::Relaxed);
+    }
+}
+
+pub fn peak_bytes() -> usize {
+    PEAK_BYTES.load(Ordering::Relaxed)
+}
+
 pub fn start() {
+    PEAK_BYTES.store(super::cached_bytes(), Ordering::Relaxed);
     REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     ACTIVE.store(true, Ordering::Release);
 }

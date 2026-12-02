@@ -140,7 +140,7 @@ fn checked_fixtures(count: usize) -> (Vec<PathBuf>, Vec<String>) {
 pub(super) fn measure_scrub(opts: &Opts, filter: &str) -> Vec<Value> {
     assert!(opts.gpu && opts.hw == "auto" && !opts.quick && opts.repeat > 0, "live scrub requires GPU, hardware and full-length sources");
     #[cfg(feature = "reverse-trace")]
-    if filter == "gopro-stack2-reverse-trace" {
+    if matches!(filter, "gopro-stack2-reverse-trace" | "gopro-stack2-predecode") {
         return varied_releases(opts.repeat, filter);
     }
     #[cfg(feature = "layer-probe")]
@@ -300,17 +300,23 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
     let (paths, hashes) = checked_fixtures(2);
     let mut results = Vec::new();
     for rep in 1..=repeat {
-        for (index, frame) in [62, 150, 118, 122, 90, 178].into_iter().enumerate() {
+        for (index, endpoint) in [62, 150, 118, 122, 90, 178].into_iter().enumerate() {
             for step in [1, -1] {
                 let direction = if index % 2 == 0 { step } else { -step };
                 #[cfg(feature = "reverse-trace")]
-                if scenario == "gopro-stack2-reverse-trace" && !matches!(frame, 118 | 178) {
+                if matches!(scenario, "gopro-stack2-reverse-trace" | "gopro-stack2-predecode") && !matches!(endpoint, 118 | 178) {
                     continue;
                 }
-                if scenario == "gopro-stack2-monitor-selection" && !matches!(frame, 118 | 178) {
+                if scenario == "gopro-stack2-monitor-selection" && !matches!(endpoint, 118 | 178) {
                     continue;
                 }
-                let from = frame - direction * 23;
+                let predecode = scenario == "gopro-stack2-predecode";
+                let boundary = endpoint + 2;
+                let reverse_course = predecode && direction > 0;
+                let from = if predecode { boundary + 21 } else { endpoint - direction * 23 };
+                let frame = if reverse_course { boundary + 14 } else { endpoint };
+                let probe =
+                    predecode.then(|| playback::BoundaryProbe { boundary, reverse_course, enable: std::env::var("FILMCRAFT_PREDECODE").as_deref() == Ok("1") });
                 let (s, seq) = session(&paths);
                 let bench = sections::new_bench(&s, 1.0);
                 let mut display = playback::Display::new(true);
@@ -319,15 +325,16 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
                 let before = filmcraft_codecs::hw::hw_stats();
                 #[cfg(feature = "reverse-trace")]
-                if scenario == "gopro-stack2-reverse-trace" {
+                if scenario == "gopro-stack2-reverse-trace" || predecode {
                     filmcraft_codecs::gop::reverse_trace::start();
                 }
-                let phase = bench.scrub_path(
+                let phase = bench.scrub_with_boundary(
                     &s,
                     seq,
                     &mut display,
                     0.5,
                     playback::ScrubPath { jumps: &[from], drags: &[(from, frame)], timeout: Duration::from_secs(8) },
+                    probe,
                 );
                 assert_eq!((phase.timeouts, phase.drag_steps, phase.release_hashes.len()), (0, 24, 1));
                 #[cfg(feature = "reverse-trace")]
@@ -340,7 +347,7 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                         })
                     })
                     .collect();
-                let monitor_trace = if scenario == "gopro-stack2-monitor-selection" {
+                let monitor_trace = if scenario == "gopro-stack2-monitor-selection" || predecode {
                     let start = phase.drag_requests[0][0].1;
                     let stamp = |t: Instant| if t >= start { playback::ms(t - start) } else { -playback::ms(start - t) };
                     let jobs:Vec<_> = bench.server.take_records().into_iter().map(|j|json!({
@@ -355,7 +362,7 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                             })
                         })
                         .collect();
-                    Some(json!({"jobs":jobs,"steps":steps}))
+                    Some(json!({"jobs":jobs,"steps":steps, "stop_ms":stamp(phase.release_start.expect("release"))}))
                 } else {
                     None
                 };
@@ -380,6 +387,11 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 #[cfg(feature = "reverse-trace")]
                 if let Some(row) = results.last_mut() {
                     row["source_trace"] = json!(trace);
+                    if predecode {
+                        row["peak_source_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
+                        row["boundary"] = json!(boundary);
+                        row["turned"] = json!(reverse_course);
+                    }
                 }
                 if let (Some(row), Some(trace)) = (results.last_mut(), monitor_trace) {
                     row["monitor_trace"] = trace;

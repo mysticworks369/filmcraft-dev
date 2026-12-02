@@ -806,7 +806,9 @@ impl GopCache {
         }
         let pool = &self.shared.pool;
         if st.bytes >= before {
-            pool.bytes.fetch_add(st.bytes - before, Ordering::Relaxed);
+            let _previous = pool.bytes.fetch_add(st.bytes - before, Ordering::Relaxed);
+            #[cfg(feature = "reverse-trace")]
+            reverse_trace::observe_bytes(_previous + (st.bytes - before));
         } else {
             pool.bytes.fetch_sub(before - st.bytes, Ordering::Relaxed);
         }
