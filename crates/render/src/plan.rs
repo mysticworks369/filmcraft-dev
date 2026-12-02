@@ -281,7 +281,14 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
         return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
     }
     let mut layers = PlanStack::default();
-    push_tracks(Scene { project, seq, t, opts, caps, sources, nest: 0 }, &mut layers);
+    let scene = Scene { project, seq, t, opts, caps, sources, nest: 0 };
+    #[cfg(feature = "layer-probe")]
+    let fetched = fetch_simple_layers(scene, &mut layers);
+    #[cfg(not(feature = "layer-probe"))]
+    let fetched = false;
+    if !fetched {
+        push_tracks(scene, &mut layers);
+    }
     if layers.exhausted || layers.cpu_only {
         return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
     }
@@ -507,6 +514,61 @@ struct Scene<'a> {
 /// `nest` counts the multi-camera clips already followed to reach `item` (see
 /// [`crate::MAX_NEST_DEPTH`]).
 fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blend>, out: &mut PlanStack) {
+    push_item_with_picture(sc, item, extra_opacity, blend, out, None);
+}
+
+type Picture = filmcraft_media::Result<(Arc<VideoFrame>, u8)>;
+
+fn layer_request(sc: Scene, item: &TrackItem, src: &filmcraft_media::SharedSource) -> Option<((u32, u32), Affine, FrameRequest)> {
+    let size = crate::source_size(sc.project, item.item)?;
+    let motion = motion_matrix(sc.seq, item, size, crate::source_par(sc.project, item.item), item.effect_time_at(sc.t));
+    let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
+    let scale = (lin * sc.opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
+    let time = crate::video_source_time(item, sc.t, src.info().frame_rate());
+    Some((size, motion, FrameRequest { time, scale }))
+}
+
+#[cfg(feature = "layer-probe")]
+pub type LayerPicture = Picture;
+
+#[cfg(feature = "layer-probe")]
+pub struct LayerRequest {
+    pub item: ItemId,
+    pub source: filmcraft_media::SharedSource,
+    pub request: FrameRequest,
+}
+
+#[cfg(feature = "layer-probe")]
+fn fetch_simple_layers(sc: Scene, out: &mut PlanStack) -> bool {
+    if !(2..=3).contains(&sc.seq.video_tracks.len()) {
+        return false;
+    }
+    let mut items = Vec::new();
+    let mut requests = Vec::new();
+    for track in &sc.seq.video_tracks {
+        let Some(item) = track.item_at(sc.t) else { return false };
+        if !track.enabled
+            || !item.enabled
+            || track.transitions.iter().any(|tr| tr.range().contains(sc.t))
+            || items.iter().any(|old: &&TrackItem| old.item == item.item)
+            || sc.project.item(item.item).and_then(|i| i.as_media()).is_none()
+            || gpu_chain(sc.project, item, sc.opts).is_none()
+        {
+            return false;
+        }
+        let Some(source) = sc.sources.source(item.item) else { return false };
+        let Some((_, _, request)) = layer_request(sc, item, &source) else { return false };
+        requests.push(LayerRequest { item: item.item, source, request });
+        items.push(item);
+    }
+    let Some(pictures) = sc.sources.fetch_layers(&requests) else { return false };
+    for (item, picture) in items.into_iter().zip(pictures) {
+        push_item_with_picture(sc, item, 1.0, None, out, Some(picture));
+    }
+    true
+}
+
+fn push_item_with_picture(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blend>, out: &mut PlanStack, picture: Option<Picture>) {
     let Scene { project, seq, t, opts, caps, sources, nest } = sc;
     if out.exhausted {
         return;
@@ -578,14 +640,9 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
     }
     if let Some(chain) = gpu_chain(project, item, opts) {
         let Some(src) = sources.source(item.item) else { return };
-        let Some(size) = crate::source_size(project, item.item) else { return };
-        let motion = motion_matrix(seq, item, size, crate::source_par(project, item.item), mt);
-        let lin = ((motion.a * motion.a + motion.b * motion.b).sqrt()).max((motion.c * motion.c + motion.d * motion.d).sqrt());
-        let want = (lin * opts.scale as f64).clamp(1.0 / 64.0, 1.0) as f32;
-        let time = crate::video_source_time(item, t, src.info().frame_rate());
-        // The GPU turns the frame as decoded, the container's display rotation folded into the
-        // layer's matrix or its effect stage: turning a 4K frame on the CPU is too slow to play (#3467).
-        let Ok((frame, turns)) = src.video_frame_unturned(FrameRequest { time, scale: want }) else { return };
+        let Some((size, motion, request)) = layer_request(sc, item, &src) else { return };
+        let want = request.scale;
+        let Ok((frame, turns)) = picture.unwrap_or_else(|| src.video_frame_unturned(request)) else { return };
         let upright = |f: &VideoFrame| if turns % 2 == 1 { (f.height, f.width) } else { (f.width, f.height) };
         let cs = crate::colorman::source_space(project, item.item, &frame);
         // HDR and wide-gamut media on a Rec. 709 sequence is converted on the GPU too (#965); log

@@ -207,6 +207,19 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
                 })
             })
             .collect();
+        #[cfg(feature = "layer-probe")]
+        let layer_spans: Vec<_> = jumps
+            .iter()
+            .map(|&f| {
+                completed.iter().find(|r| r.key.frame == f).map(|r| {
+                    r.layer_spans
+                        .iter()
+                        .flatten()
+                        .map(|(id, start, end)| json!({"item":id.0,"start_ms":playback::ms(*start),"end_ms":playback::ms(*end)}))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
         phases.push(json!({
             "seek_work":seek_work, "seek_pixel_hashes":r.seek_pixel_hashes,
             "phase":phase, "revision":s.revision, "seek_frames":jumps, "seek_ms":r.seek_samples, "drags":drags,
@@ -216,6 +229,30 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
             "present_p95_ms":playback::pct(&r.present_ms,0.95), "source_p95_ms":playback::pct(&source,0.95), "service_p95_ms":playback::pct(&service,0.95), "queue_p95_ms":playback::pct(&queued,0.95),
             "decoded":r.gop.decoded, "decoder_ms_per_sample":r.gop.decode_ms_per_sample(), "gop_seeks":r.gop.seeks
         }));
+        #[cfg(feature = "layer-probe")]
+        if let Some(phase) = phases.last_mut() {
+            phase["seek_layer_spans"] = json!(layer_spans);
+            let mut superseded = Vec::new();
+            for drag in &r.drag_requests {
+                for steps in drag.windows(2) {
+                    let (frame, requested) = steps[0];
+                    let next = steps[1].1;
+                    if let Some(job) = records.iter().find(|j| j.key.revision == s.revision && j.key.frame == frame && j.queued >= requested && j.queued < next)
+                    {
+                        let late = job.finished.saturating_duration_since(next.max(job.started));
+                        let source_tail = job.layer_batch_start.map(|start| {
+                            job.layer_spans
+                                .iter()
+                                .flatten()
+                                .map(|(_, a, b)| playback::ms((start + *b).saturating_duration_since(next.max(start + *a))))
+                                .collect::<Vec<_>>()
+                        });
+                        superseded.push(json!({"frame":frame,"cancelled":job.cancelled,"worker_ms_after_next_request":playback::ms(late),"source_ms_after_next_request":source_tail}));
+                    }
+                }
+            }
+            phase["superseded_drag_jobs"] = json!(superseded);
+        }
         seeks.extend(r.seek_ms);
         releases.extend(r.settle_ms);
         timeouts += r.timeouts;

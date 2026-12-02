@@ -50,6 +50,11 @@ pub use image::Image;
 /// Resolves project items to media sources (the engine owns the media pool).
 pub trait SourceProvider: Sync {
     fn source(&self, item: ItemId) -> Option<SharedSource>;
+
+    #[cfg(feature = "layer-probe")]
+    fn fetch_layers(&self, _requests: &[plan::LayerRequest]) -> Option<Vec<plan::LayerPicture>> {
+        None
+    }
 }
 
 impl<F: Fn(ItemId) -> Option<SharedSource> + Sync> SourceProvider for F {

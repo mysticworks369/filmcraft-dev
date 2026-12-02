@@ -541,9 +541,13 @@ impl Bench {
         for &(from, to) in path.drags {
             let mut seen = std::collections::BTreeSet::new();
             let mut previous = display.last;
+            #[cfg(feature = "layer-probe")]
+            let mut requests = Vec::new();
             for step in 0..=from.abs_diff(to) {
                 let frame = from + (to - from).signum() * step as i64;
                 let wanted = key(frame);
+                #[cfg(feature = "layer-probe")]
+                requests.push((frame, Instant::now()));
                 self.server.request(wanted, rate.tick_of(frame), scale, &project, 0);
                 if display.refresh(&self.server, wanted) {
                     rep.drag_shown += 1;
@@ -559,6 +563,8 @@ impl Bench {
                 rep.drag_steps += 1;
                 std::thread::sleep(period);
             }
+            #[cfg(feature = "layer-probe")]
+            rep.drag_requests.push(requests);
             rep.distinct_per_drag.push(seen.len());
             let elapsed = wait(display, key(to), Instant::now());
             rep.release_samples.push(elapsed);
@@ -602,6 +608,8 @@ pub struct ScrubReport {
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
     pub distinct_per_drag: Vec<usize>,
+    #[cfg(feature = "layer-probe")]
+    pub drag_requests: Vec<Vec<(i64, Instant)>>,
     pub settle_ms: Vec<f64>,
     pub timeouts: usize,
     pub drag_steps: usize,

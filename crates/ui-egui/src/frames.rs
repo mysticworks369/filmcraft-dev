@@ -267,6 +267,10 @@ pub struct JobRecord {
     /// source's decoder lock; the decoder's own worker threads are not included in `source_cpu`).
     pub source_wall: Duration,
     pub source_cpu: Duration,
+    #[cfg(feature = "layer-probe")]
+    pub layer_batch_start: Option<Instant>,
+    #[cfg(feature = "layer-probe")]
+    pub layer_spans: [Option<(ItemId, Duration, Duration)>; 3],
     /// The frame came from a render preview.
     pub preview: bool,
     /// The job was cancelled while running (its result was discarded).
@@ -370,7 +374,15 @@ struct JobProvider {
     inner: filmcraft_engine::media_pool::PoolProvider,
 }
 
+#[cfg(feature = "layer-probe")]
+mod layer_probe;
+
 impl filmcraft_render::SourceProvider for JobProvider {
+    #[cfg(feature = "layer-probe")]
+    fn fetch_layers(&self, requests: &[filmcraft_render::plan::LayerRequest]) -> Option<Vec<filmcraft_render::plan::LayerPicture>> {
+        layer_probe::fetch(requests)
+    }
+
     fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
         let s = self.inner.pool.monitor_source(item, self.inner.source(item)?);
         Some(Arc::new(TimedSource(s, item)))
@@ -1221,6 +1233,11 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
     }
     let profiling = sh.profiling.load(Ordering::Relaxed);
     let (started, cpu0) = (Instant::now(), if profiling { thread_cpu_time().unwrap_or_default() } else { Duration::ZERO });
+    #[cfg(feature = "layer-probe")]
+    {
+        layer_probe::SPANS.set([None; 3]);
+        layer_probe::BATCH_START.set(None);
+    }
     SOURCE_TIME.with(|s| s.set((Duration::ZERO, Duration::ZERO)));
     SLOWEST_SOURCE.with(|s| s.set(None));
     PROFILING.with(|p| p.set(profiling));
@@ -1298,6 +1315,10 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
             cpu: thread_cpu_time().unwrap_or_default().saturating_sub(cpu0),
             source_wall,
             source_cpu,
+            #[cfg(feature = "layer-probe")]
+            layer_batch_start: layer_probe::BATCH_START.get(),
+            #[cfg(feature = "layer-probe")]
+            layer_spans: layer_probe::SPANS.get(),
             preview,
             cancelled,
         };
