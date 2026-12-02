@@ -533,6 +533,8 @@ pub struct GopCache {
     /// The container's clean aperture, cut from every frame before the rotation.
     crop: Option<Region>,
     budget: usize,
+    #[cfg(feature = "reverse-trace")]
+    retention_frames: Option<std::num::NonZeroUsize>,
 }
 
 /// The cache reserves room for this many small frames: a frame-threaded decoder runs up to ~2x
@@ -671,7 +673,21 @@ impl GopCache {
             pool: pool.clone(),
         });
         pool.register(&shared);
-        Self { shared, explicit_color, rotation: 0, crop: None, budget: FRAME_CACHE_CEILING }
+        Self {
+            shared,
+            explicit_color,
+            rotation: 0,
+            crop: None,
+            budget: FRAME_CACHE_CEILING,
+            #[cfg(feature = "reverse-trace")]
+            retention_frames: None,
+        }
+    }
+
+    #[cfg(feature = "reverse-trace")]
+    pub(crate) fn with_retention_frames(mut self, frames: Option<std::num::NonZeroUsize>) -> Self {
+        self.retention_frames = frames;
+        self
     }
 
     /// Turn every decoded frame clockwise by `quarter_turns` × 90° (the container's display
@@ -763,6 +779,8 @@ impl GopCache {
             st.drafts.remove(&pts);
         }
         let budget = self.cache_budget(f.byte_size());
+        #[cfg(feature = "reverse-trace")]
+        let budget = self.retention_frames.map_or(budget, |count| budget.min(count.get().saturating_mul(f.byte_size())));
         let before = st.bytes;
         st.bytes += f.byte_size();
         st.raw.remove(&pts);

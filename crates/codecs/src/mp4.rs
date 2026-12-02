@@ -417,7 +417,16 @@ impl Mp4Source {
             vtrack,
             video: cache(),
             #[cfg(feature = "reverse-trace")]
-            previous_group: (std::env::var("FILMCRAFT_SEPARATE_GOP").as_deref() == Ok("1")).then(|| (Default::default(), cache())),
+            previous_group: if std::env::var("FILMCRAFT_SEPARATE_GOP").as_deref() == Ok("1") {
+                let frames = std::env::var("FILMCRAFT_PREDECODE_FRAMES")
+                    .ok()
+                    .map(|v| v.parse())
+                    .transpose()
+                    .map_err(|_| CodecError::Unsupported("invalid speculative retention frame count".into()))?;
+                Some((Default::default(), cache().with_retention_frames(frames)))
+            } else {
+                None
+            },
             snap,
             audios,
         })
