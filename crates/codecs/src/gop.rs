@@ -348,7 +348,12 @@ struct Pool {
 }
 
 /// The part of a [`GopCache`] its pool reaches.
+#[cfg(feature = "reverse-trace")]
+pub mod reverse_trace;
+
 struct Shared {
+    #[cfg(feature = "reverse-trace")]
+    trace_id: usize,
     state: Mutex<State>,
     pool: Arc<Pool>,
 }
@@ -646,6 +651,8 @@ impl GopCache {
     /// An empty cache whose decoders and frame memory count against `pool`.
     fn in_pool(explicit_color: Option<ColorInfo>, pool: Arc<Pool>) -> Self {
         let shared = Arc::new(Shared {
+            #[cfg(feature = "reverse-trace")]
+            trace_id: reverse_trace::next_cache(),
             state: Mutex::new(State {
                 decoder: None,
                 intra: false,
@@ -887,6 +894,8 @@ impl GopCache {
         let lock_started = Instant::now();
         let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         LOOKUP_LOCK_NS.fetch_add(lock_started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(feature = "reverse-trace")]
+        let mut trace = reverse_trace::Request::new(self.shared.trace_id, want_pts, st.frames.keys().copied());
         let _decoding = DecodingGuard::enter(me);
         st.last_used = Instant::now();
         st.pin = want_pts;
@@ -925,11 +934,30 @@ impl GopCache {
         }
         // with the lock held: see `isolated`
         let st = &mut *st;
-        isolated(|| self.decode_until(st, s, i, want_pts, late_before, draft))
+        isolated(|| {
+            self.decode_until(
+                st,
+                s,
+                i,
+                late_before,
+                draft,
+                #[cfg(feature = "reverse-trace")]
+                &mut trace,
+            )
+        })
     }
 
     /// Decode (the lock held) until the frame with `want_pts` (sample `i`) is cached; return it.
-    fn decode_until(&self, st: &mut State, s: &dyn VideoSamples, i: usize, want_pts: i64, late_before: Option<i64>, draft: bool) -> crate::Result<Taken> {
+    fn decode_until(
+        &self,
+        st: &mut State,
+        s: &dyn VideoSamples,
+        i: usize,
+        late_before: Option<i64>,
+        draft: bool,
+        #[cfg(feature = "reverse-trace")] trace: &mut Option<reverse_trace::Request>,
+    ) -> crate::Result<Taken> {
+        let want_pts = s.pts(i);
         let n = s.count();
         let mut key = decode_start(s, i);
         // Continue the running decoder when it has passed the wanted sample's sync sample and
@@ -962,6 +990,10 @@ impl GopCache {
             {
                 restart = Some(safe);
             }
+        }
+        #[cfg(feature = "reverse-trace")]
+        if let (Some(start), Some(trace)) = (restart, trace.as_mut()) {
+            trace.record.restart_pts = Some(s.pts(start));
         }
         if let Some(start) = restart {
             key = start;
@@ -1003,7 +1035,15 @@ impl GopCache {
             let Some(decoder) = st.decoder.as_mut() else {
                 return Err(CodecError::Decode("no video decoder".into()));
             };
+            #[cfg(feature = "reverse-trace")]
+            if let Some(trace) = trace {
+                trace.record.fed_pts.push(s.pts(k));
+            }
             let out = timed(|| decoder.decode(&data, s.pts(k)))?;
+            #[cfg(feature = "reverse-trace")]
+            if let Some(trace) = trace {
+                trace.record.output_pts.extend(out.iter().map(|d| d.pts));
+            }
             st.next += 1;
             DECODED.fetch_add(1, Ordering::Relaxed);
             keep(&mut mine, self.store_output(st, out, want_pts));
@@ -1013,6 +1053,10 @@ impl GopCache {
         }
         if st.cached(want_pts, draft).is_none() {
             let out = st.decoder.as_mut().map(|d| timed(|| d.flush())).unwrap_or_default();
+            #[cfg(feature = "reverse-trace")]
+            if let Some(trace) = trace {
+                trace.record.output_pts.extend(out.iter().map(|d| d.pts));
+            }
             keep(&mut mine, self.store_output(st, out, want_pts));
             st.next = usize::MAX;
         }

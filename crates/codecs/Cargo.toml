@@ -12,6 +12,8 @@ workspace = true
 [features]
 # Opt-in A/B experiment for forward seeks across a sync sample.
 seek-probe = []
+# Capture per-request source-cache and decoder evidence for the reverse-drag benchmark.
+reverse-trace = []
 
 [dependencies]
 craft-y4m = { workspace = true }

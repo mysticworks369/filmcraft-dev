@@ -139,6 +139,10 @@ fn checked_fixtures(count: usize) -> (Vec<PathBuf>, Vec<String>) {
 
 pub(super) fn measure_scrub(opts: &Opts, filter: &str) -> Vec<Value> {
     assert!(opts.gpu && opts.hw == "auto" && !opts.quick && opts.repeat > 0, "live scrub requires GPU, hardware and full-length sources");
+    #[cfg(feature = "reverse-trace")]
+    if filter == "gopro-stack2-reverse-trace" {
+        return varied_releases(opts.repeat, filter);
+    }
     #[cfg(feature = "layer-probe")]
     if filter == "gopro-stack2-varied-release" {
         return varied_releases(opts.repeat, filter);
@@ -299,6 +303,10 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
         for (index, frame) in [62, 150, 118, 122, 90, 178].into_iter().enumerate() {
             for step in [1, -1] {
                 let direction = if index % 2 == 0 { step } else { -step };
+                #[cfg(feature = "reverse-trace")]
+                if scenario == "gopro-stack2-reverse-trace" && !matches!(frame, 118 | 178) {
+                    continue;
+                }
                 let from = frame - direction * 23;
                 let (s, seq) = session(&paths);
                 let bench = sections::new_bench(&s, 1.0);
@@ -307,6 +315,10 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 assert_eq!(s.media.open_sources(), 0);
                 assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
                 let before = filmcraft_codecs::hw::hw_stats();
+                #[cfg(feature = "reverse-trace")]
+                if scenario == "gopro-stack2-reverse-trace" {
+                    filmcraft_codecs::gop::reverse_trace::start();
+                }
                 let phase = bench.scrub_path(
                     &s,
                     seq,
@@ -315,6 +327,16 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                     playback::ScrubPath { jumps: &[from], drags: &[(from, frame)], timeout: Duration::from_secs(8) },
                 );
                 assert_eq!((phase.timeouts, phase.drag_steps, phase.release_hashes.len()), (0, 24, 1));
+                #[cfg(feature = "reverse-trace")]
+                let trace: Vec<_> = filmcraft_codecs::gop::reverse_trace::finish()
+                    .into_iter()
+                    .map(|r| {
+                        json!({
+                            "cache":r.cache, "target_pts":r.target_pts, "cached_pts":r.cached_pts,
+                            "restart_pts":r.restart_pts, "fed_pts":r.fed_pts, "output_pts":r.output_pts
+                        })
+                    })
+                    .collect();
                 let key = FrameKey { target: display.target(seq), frame, size: 500, revision: s.revision, draft: false };
                 let rate = FrameRate::FPS_30;
                 let ready = bench.server.preroll_ready(key, 1.0, 239);
@@ -333,6 +355,10 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                     "preroll_ms":play.preroll_ms, "first_motion_ms":play.first_motion_ms.expect("resume showed motion"),
                     "exact_slots":play.exact_slots, "serial_playback_batches":play.playback_batches, "hw_frames":after.frames-before.frames
                 }));
+                #[cfg(feature = "reverse-trace")]
+                if let Some(row) = results.last_mut() {
+                    row["source_trace"] = json!(trace);
+                }
                 finish_run(bench, s);
             }
         }

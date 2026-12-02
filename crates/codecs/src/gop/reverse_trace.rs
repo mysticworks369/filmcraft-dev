@@ -1,0 +1,50 @@
+//! Per-source observations for the opt-in HEVC reverse-drag experiment.
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
+#[derive(Default)]
+pub struct Record {
+    pub cache: usize,
+    pub target_pts: i64,
+    pub cached_pts: Vec<i64>,
+    pub restart_pts: Option<i64>,
+    pub fed_pts: Vec<i64>,
+    pub output_pts: Vec<i64>,
+}
+
+static REQUESTS: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+static NEXT_CACHE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn next_cache() -> usize {
+    NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn start() {
+    REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    ACTIVE.store(true, Ordering::Release);
+}
+
+pub fn finish() -> Vec<Record> {
+    ACTIVE.store(false, Ordering::Release);
+    std::mem::take(&mut *REQUESTS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+pub(super) struct Request {
+    pub(super) record: Record,
+}
+
+impl Request {
+    pub(super) fn new(cache: usize, target_pts: i64, cached_pts: impl Iterator<Item = i64>) -> Option<Self> {
+        ACTIVE.load(Ordering::Acquire).then(|| Self { record: Record { cache, target_pts, cached_pts: cached_pts.collect(), ..Default::default() } })
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).push(std::mem::take(&mut self.record));
+    }
+}
