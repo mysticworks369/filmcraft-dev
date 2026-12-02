@@ -133,6 +133,8 @@ fn straight_srgb(a: u8, v: u8) -> u8 {
 }
 
 struct Job {
+    #[cfg(feature = "layer-probe")]
+    interactive: bool,
     key: FrameKey,
     queued: Instant,
     /// Set when the job is no longer wanted; sources poll it (`filmcraft_media::cancel`).
@@ -371,6 +373,8 @@ impl filmcraft_media::MediaSource for TimedSource {
 /// The job's source provider: the pool, with source fetches timed (the time feeds
 /// [`FrameServer::render_cost`] and, while profiling, [`JobRecord`]).
 struct JobProvider {
+    #[cfg(feature = "layer-probe")]
+    interactive: bool,
     inner: filmcraft_engine::media_pool::PoolProvider,
 }
 
@@ -380,7 +384,7 @@ mod layer_probe;
 impl filmcraft_render::SourceProvider for JobProvider {
     #[cfg(feature = "layer-probe")]
     fn fetch_layers(&self, requests: &[filmcraft_render::plan::LayerRequest]) -> Option<Vec<filmcraft_render::plan::LayerPicture>> {
-        layer_probe::fetch(requests)
+        layer_probe::fetch(requests, self.interactive)
     }
 
     fn source(&self, item: ItemId) -> Option<filmcraft_media::SharedSource> {
@@ -482,6 +486,8 @@ pub struct FrameServer {
 }
 
 struct FrameRequest<'a> {
+    #[cfg(feature = "layer-probe")]
+    interactive: bool,
     key: FrameKey,
     time: Tick,
     scale: f32,
@@ -779,7 +785,18 @@ impl FrameServer {
     /// non-reference pictures, while nearby frames stay decoded (and cached) for scrubbing back.
     pub fn request(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>, prio: u32) {
         let late = (prio == 0).then(|| Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest { key, time, scale, project, priority: prio, prefetch: false, catch_up: late, view: 0 });
+        self.request_job(FrameRequest {
+            #[cfg(feature = "layer-probe")]
+            interactive: prio == 0,
+            key,
+            time,
+            scale,
+            project,
+            priority: prio,
+            prefetch: false,
+            catch_up: late,
+            view: 0,
+        });
     }
 
     /// [`FrameServer::request`] at `prio` 0 for one of several pictures of the same target and
@@ -791,11 +808,33 @@ impl FrameServer {
     pub fn request_in_view(&self, key: FrameKey, time: Tick, scale: f32, project: &Arc<Project>, view: u32) {
         let view = view.min(SHARED_VIEW - 1);
         let catch_up = Some(Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest { key, time, scale, project, priority: 0, prefetch: false, catch_up, view });
+        self.request_job(FrameRequest {
+            #[cfg(feature = "layer-probe")]
+            interactive: true,
+            key,
+            time,
+            scale,
+            project,
+            priority: 0,
+            prefetch: false,
+            catch_up,
+            view,
+        });
     }
 
     fn request_job(&self, request: FrameRequest<'_>) {
-        let FrameRequest { key, time, scale, project, priority: prio, prefetch, catch_up, view } = request;
+        let FrameRequest {
+            key,
+            time,
+            scale,
+            project,
+            priority: prio,
+            prefetch,
+            catch_up,
+            view,
+            #[cfg(feature = "layer-probe")]
+            interactive,
+        } = request;
         let hit = || self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).request_hits += 1;
         if self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
             || self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
@@ -853,7 +892,20 @@ impl FrameServer {
                 }
             }
         }
-        q.push_back(Job { key, queued: Instant::now(), cancel: Default::default(), prefetch, catch_up, time, scale, project: project.clone(), prio, view });
+        q.push_back(Job {
+            #[cfg(feature = "layer-probe")]
+            interactive,
+            key,
+            queued: Instant::now(),
+            cancel: Default::default(),
+            prefetch,
+            catch_up,
+            time,
+            scale,
+            project: project.clone(),
+            prio,
+            view,
+        });
         drop(q);
         self.shared.cv.notify_one();
     }
@@ -873,6 +925,8 @@ impl FrameServer {
         if lead <= 1 {
             // the frame due now; once the clock runs, the frames before it are late
             self.request_job(FrameRequest {
+                #[cfg(feature = "layer-probe")]
+                interactive: false,
                 key,
                 time: rate.tick_of(key.frame),
                 scale,
@@ -901,6 +955,8 @@ impl FrameServer {
                 // forward play: frames before the playhead are late (reverse play skips nothing)
                 let late = (!preroll && dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
                 self.request_job(FrameRequest {
+                    #[cfg(feature = "layer-probe")]
+                    interactive: false,
                     key: FrameKey { frame: f, ..key },
                     time: rate.tick_of(f),
                     scale,
@@ -1334,7 +1390,11 @@ fn preview_frame(job: &Job, seq: ItemId, pool: &MediaPool, previews: &PreviewSto
 }
 
 fn provider(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>) -> JobProvider {
-    JobProvider { inner: pool.provider(job.project.clone(), services.clone()) }
+    JobProvider {
+        #[cfg(feature = "layer-probe")]
+        interactive: job.interactive,
+        inner: pool.provider(job.project.clone(), services.clone()),
+    }
 }
 
 fn plan_job(
@@ -1753,6 +1813,8 @@ mod tests {
         let s = filmcraft_engine::Session::default();
         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
         let job = Job {
+            #[cfg(feature = "layer-probe")]
+            interactive: false,
             key: FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false },
             queued: web_time::Instant::now(),
             cancel: Default::default(),

@@ -9,10 +9,11 @@ thread_local! {
     pub(super) static SPANS: Cell<Spans> = const { Cell::new([None; 3]) };
 }
 
-pub(super) fn fetch(requests: &[LayerRequest]) -> Option<Vec<LayerPicture>> {
+pub(super) fn fetch(requests: &[LayerRequest], interactive: bool) -> Option<Vec<LayerPicture>> {
     let parallel = match std::env::var("FILMCRAFT_LAYER_FETCH").as_deref() {
         Ok("serial") => false,
         Ok("parallel") => true,
+        Ok("interactive") => interactive,
         _ => return None,
     };
     let before = SOURCE_TIME.get();

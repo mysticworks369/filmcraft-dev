@@ -231,6 +231,9 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
         }));
         #[cfg(feature = "layer-probe")]
         if let Some(phase) = phases.last_mut() {
+            phase["release_pixel_hashes"] = json!(r.release_hashes);
+            phase["resume_exact_slots"] = json!(resume.exact_slots);
+            phase["resume_batches"] = json!([resume.playback_batches, resume.overlapping_batches]);
             phase["seek_layer_spans"] = json!(layer_spans);
             let mut superseded = Vec::new();
             for drag in &r.drag_requests {

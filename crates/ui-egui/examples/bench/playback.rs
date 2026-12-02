@@ -139,6 +139,16 @@ impl Display {
         Self { gpu, last: None, present: Vec::new(), ui_cpu: Duration::ZERO, uploaded: 0 }
     }
 
+    fn pixel_hash(&self) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let (comp, _) = self.gpu.as_ref().expect("GPU picture comparison");
+        let output = comp.read_output().expect("read displayed GPU pixels");
+        assert!(!output.2.is_empty());
+        let mut hash = DefaultHasher::new();
+        output.hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+
     pub fn gpu_available(&self) -> bool {
         self.gpu.is_some()
     }
@@ -225,6 +235,10 @@ pub struct PlayReport {
     pub exact_slots: Vec<bool>,
     /// First presented picture after the initial frame, measured from Play (including preroll).
     pub first_motion_ms: Option<f64>,
+    #[cfg(feature = "layer-probe")]
+    pub playback_batches: usize,
+    #[cfg(feature = "layer-probe")]
+    pub overlapping_batches: usize,
 }
 
 pub fn pct(v: &[f64], p: f64) -> f64 {
@@ -382,6 +396,11 @@ impl Bench {
             }
         }
         for r in &recs {
+            #[cfg(feature = "layer-probe")]
+            if let [Some((_, a, b)), Some((_, c, d)), _] = r.layer_spans {
+                rep.playback_batches += 1;
+                rep.overlapping_batches += usize::from(a.max(c) < b.min(d));
+            }
             // Preroll jobs run before the play clock; counting them as on-clock latency made
             // the LongGOP seek look like a mid-play stall (`lat.max` ≈ `preroll_ms`).
             let on_clock = r.queued >= anchor && due_at.contains_key(&r.key.frame) && r.key.target == target;
@@ -524,14 +543,8 @@ impl Bench {
             rep.seek_work.push(filmcraft_codecs::gop_stats() - before);
             rep.seek_samples.push(elapsed);
             if verify_pixels {
-                use std::hash::{DefaultHasher, Hash, Hasher};
                 assert!(elapsed.is_some(), "cannot verify a timed-out seek");
-                let (comp, _) = display.gpu.as_ref().expect("GPU seek comparison");
-                let output = comp.read_output().expect("read displayed GPU pixels");
-                assert!(!output.2.is_empty());
-                let mut hash = DefaultHasher::new();
-                output.hash(&mut hash);
-                rep.seek_pixel_hashes.push(format!("{:016x}", hash.finish()));
+                rep.seek_pixel_hashes.push(display.pixel_hash());
             }
             match elapsed {
                 Some(l) => rep.seek_ms.push(l),
@@ -568,13 +581,19 @@ impl Bench {
             rep.distinct_per_drag.push(seen.len());
             let elapsed = wait(display, key(to), Instant::now());
             rep.release_samples.push(elapsed);
+            if verify_pixels && std::env::var_os("FILMCRAFT_RESUME_PROBE").is_some() {
+                assert!(elapsed.is_some() && display.last == Some(key(to)));
+                rep.release_hashes.push(display.pixel_hash());
+            }
             match elapsed {
                 Some(l) => rep.settle_ms.push(l),
                 None => rep.timeouts += 1,
             }
         }
-        self.server.retain_queue(|_| false);
-        std::thread::sleep(Duration::from_millis(50));
+        if std::env::var_os("FILMCRAFT_RESUME_PROBE").is_none() {
+            self.server.retain_queue(|_| false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
         rep.process_cpu_ms = ms(process_cpu_time().unwrap_or_default().saturating_sub(p0));
         rep.present_ms = display.present.iter().map(|&t| ms(t)).collect();
         rep.gop = filmcraft_codecs::gop_stats() - gop0;
@@ -605,6 +624,7 @@ pub struct ScrubReport {
     pub seek_samples: Vec<Option<f64>>,
     pub seek_work: Vec<filmcraft_codecs::GopStats>,
     pub seek_pixel_hashes: Vec<String>,
+    pub release_hashes: Vec<String>,
     pub release_samples: Vec<Option<f64>>,
     pub present_ms: Vec<f64>,
     pub distinct_per_drag: Vec<usize>,
