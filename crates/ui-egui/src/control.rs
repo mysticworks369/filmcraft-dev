@@ -273,10 +273,18 @@ fn set_timeline(app: &mut FilmcraftApp, p: &Value) -> Result<(), String> {
         app.ui.timeline.fit_pending = true;
     }
     if let Some(v) = tl.get("videoTrackHeight").and_then(Value::as_f64) {
+        let ids: Vec<u64> = app.session.active_sequence().map(|s| s.video_tracks.iter().map(|t| t.id.0).collect()).unwrap_or_default();
         app.ui.timeline.video_track_h = v as f32;
+        for id in ids {
+            app.ui.timeline.track_heights.remove(&id);
+        }
     }
     if let Some(v) = tl.get("audioTrackHeight").and_then(Value::as_f64) {
+        let ids: Vec<u64> = app.session.active_sequence().map(|s| s.audio_tracks.iter().map(|t| t.id.0).collect()).unwrap_or_default();
         app.ui.timeline.audio_track_h = v as f32;
+        for id in ids {
+            app.ui.timeline.track_heights.remove(&id);
+        }
     }
     if let Some(v) = tl.get("showVideoNames").and_then(Value::as_bool) {
         app.ui.timeline.show_video_names = v;

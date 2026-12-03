@@ -40,13 +40,16 @@ pub struct KeysState {
     pub maximized: Option<PanelKind>,
     /// Track heights before Expand / Minimize All Tracks (pressing again restores them).
     pub saved_heights: Option<[f32; 2]>,
+    /// Per-track height overrides saved alongside `saved_heights`.
+    #[serde(default)]
+    pub saved_track_heights: std::collections::BTreeMap<u64, f32>,
     /// Icon view columns in the last frame (Move Selection Up / Down step).
     pub icon_columns: usize,
 }
 
 impl Default for KeysState {
     fn default() -> Self {
-        Self { maximized: None, saved_heights: None, icon_columns: 1 }
+        Self { maximized: None, saved_heights: None, saved_track_heights: Default::default(), icon_columns: 1 }
     }
 }
 
@@ -217,9 +220,20 @@ pub fn route(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, params: &Val
         "timeline.expandAllTracks" | "timeline.minimizeAllTracks" => Ok(all_heights(app, id == "timeline.expandAllTracks")),
         "timeline.increaseVideoHeight" | "timeline.decreaseVideoHeight" | "timeline.increaseAudioHeight" | "timeline.decreaseAudioHeight" => {
             let d = if id.contains("increase") { HEIGHT_STEP } else { -HEIGHT_STEP };
+            let video = id.contains("Video");
+            let track_ids: Vec<u64> = app
+                .session
+                .active_sequence()
+                .map(|s| if video { s.video_tracks.iter().map(|t| t.id.0).collect() } else { s.audio_tracks.iter().map(|t| t.id.0).collect() })
+                .unwrap_or_default();
             let tv = &mut app.ui.timeline;
-            let h = if id.contains("Video") { &mut tv.video_track_h } else { &mut tv.audio_track_h };
+            let h = if video { &mut tv.video_track_h } else { &mut tv.audio_track_h };
             *h = (*h + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
+            for tid in track_ids {
+                if let Some(th) = tv.track_heights.get_mut(&tid) {
+                    *th = (*th + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
+                }
+            }
             Ok(json!({"videoTrackHeight": tv.video_track_h, "audioTrackHeight": tv.audio_track_h}))
         }
         "timeline.nextScreen" | "timeline.prevScreen" => {
@@ -353,16 +367,18 @@ fn play_range(app: &mut FilmcraftApp, preroll: bool) -> Result<Value, String> {
 fn all_heights(app: &mut FilmcraftApp, expand: bool) -> Value {
     let tv = &mut app.ui.timeline;
     let target = if expand { 120.0 } else { MIN_TRACK_H };
-    let at_target = tv.video_track_h == target && tv.audio_track_h == target;
+    let at_target = tv.video_track_h == target && tv.audio_track_h == target && tv.track_heights.values().all(|&h| h == target);
     match (at_target, app.ui.keys.saved_heights) {
         // pressing again restores the heights from before
         (true, Some([v, a])) => {
             tv.video_track_h = v;
             tv.audio_track_h = a;
+            tv.track_heights = std::mem::take(&mut app.ui.keys.saved_track_heights);
             app.ui.keys.saved_heights = None;
         }
         _ => {
             app.ui.keys.saved_heights = Some([tv.video_track_h, tv.audio_track_h]);
+            app.ui.keys.saved_track_heights = std::mem::take(&mut tv.track_heights);
             tv.video_track_h = target;
             tv.audio_track_h = target;
         }

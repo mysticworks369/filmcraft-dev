@@ -21,9 +21,17 @@ impl Driver {
         self.harness.state()
     }
 
-    fn heights(&self) -> (f32, f32) {
+    fn track_heights(&self) -> (Vec<f32>, Vec<f32>) {
+        let seq = self.app().session.active_sequence().unwrap();
         let v = &self.app().ui.timeline;
-        (v.video_track_h, v.audio_track_h)
+        let vh = seq.video_tracks.iter().map(|t| v.track_height(t.id, filmcraft_project::TrackKind::Video)).collect();
+        let ah = seq.audio_tracks.iter().map(|t| v.track_height(t.id, filmcraft_project::TrackKind::Audio)).collect();
+        (vh, ah)
+    }
+
+    fn heights(&self) -> (f32, f32) {
+        let (vh, ah) = self.track_heights();
+        (*vh.last().unwrap(), *ah.last().unwrap())
     }
 
     /// Drag from the middle of the element `id` by `dy` points.
@@ -155,4 +163,70 @@ fn playhead_head_is_short_and_sits_on_the_ruler_tick_row() {
         head.min.y,
         ruler.max.y - 14.0
     );
+}
+
+/// Task 9: Dragging one track's line resizes only that track; sibling tracks keep their heights,
+/// the per-track heights survive save + reopen, and "All tracks" still resizes all 3.
+#[test]
+fn dragging_a_line_resizes_only_the_track_it_belongs_to() {
+    let mut d = Driver::demo();
+    // Ensure at least 3 video and 3 audio tracks exist.
+    {
+        let seq = d.app().session.active_sequence().unwrap();
+        let add_v = 3usize.saturating_sub(seq.video_tracks.len());
+        let add_a = 3usize.saturating_sub(seq.audio_tracks.len());
+        if add_v > 0 || add_a > 0 {
+            d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {"video": add_v, "audio": add_a}}));
+        }
+    }
+    d.ok("ui.set", json!({"timeline": {"videoTrackHeight": 32.0, "audioTrackHeight": 32.0}}));
+    d.frames(3);
+    let (v0, a0) = d.track_heights();
+    assert!(v0.len() >= 3 && a0.len() >= 3);
+
+    // Drag V2's top edge up: only V2 grows; V1 and V3 keep their height.
+    d.drag("timeline.track.V2.resize", 0.5, -24.0);
+    let (v1, a1) = d.track_heights();
+    assert!(v1[1] > v0[1] + 10.0, "V2 grew: {} -> {}", v0[1], v1[1]);
+    assert_eq!(v1[0], v0[0], "V1 unchanged");
+    assert_eq!(v1[2], v0[2], "V3 unchanged");
+    assert_eq!(a1, a0, "audio tracks unchanged");
+
+    // Drag A2's bottom edge down: only A2 grows; A1 and A3 keep their height.
+    d.drag("timeline.track.A2.resize", 0.5, 24.0);
+    let (v2, a2) = d.track_heights();
+    assert_eq!(v2, v1, "video tracks unchanged");
+    assert!(a2[1] > a0[1] + 10.0, "A2 grew: {} -> {}", a0[1], a2[1]);
+    assert_eq!(a2[0], a0[0], "A1 unchanged");
+    assert_eq!(a2[2], a0[2], "A3 unchanged");
+
+    // Save project and reopen in a fresh Driver: per-track heights survive.
+    let dir = std::env::temp_dir().join(format!("filmcraft-track-heights-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("heights.fcproj");
+    d.frames(2);
+    d.ok("engine.execute", json!({"command": "file.save", "params": {"path": path.to_string_lossy()}}));
+
+    let mut reopen = filmcraft_engine::Session::default();
+    reopen.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    let mut d2 = Driver::open(reopen, builder().with_size(egui::vec2(1600.0, 1400.0)));
+    d2.frames(3);
+    let (vr, ar) = d2.track_heights();
+    assert_eq!(vr, v2, "video per-track heights survive reopen");
+    assert_eq!(ar, a2, "audio per-track heights survive reopen");
+
+    // "Expand All Tracks" and "Minimize All Tracks" still resize all tracks together.
+    d2.ok("ui.menu.invoke", json!({"id": "timeline.expandAllTracks"}));
+    d2.frames(2);
+    let (ve, ae) = d2.track_heights();
+    assert!(ve.iter().all(|&h| h == 120.0), "all video tracks expanded: {ve:?}");
+    assert!(ae.iter().all(|&h| h == 120.0), "all audio tracks expanded: {ae:?}");
+
+    d2.ok("ui.menu.invoke", json!({"id": "timeline.minimizeAllTracks"}));
+    d2.frames(2);
+    let (vm, am) = d2.track_heights();
+    assert!(vm.iter().all(|&h| h < 40.0), "all video tracks minimized: {vm:?}");
+    assert!(am.iter().all(|&h| h < 40.0), "all audio tracks minimized: {am:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -386,7 +386,19 @@ mod tests {
             script_tabs: Default::default(),
             open_sequences: vec![seq],
             active_sequence: Some(seq),
-            sequences: [(seq, SequenceView { pps: 80.0, scroll: 1.5, v_scroll: 0.0, a_scroll: 4.0, video_track_h: 60.0, audio_track_h: 56.0 })].into(),
+            sequences: [(
+                seq,
+                SequenceView {
+                    pps: 80.0,
+                    scroll: 1.5,
+                    v_scroll: 0.0,
+                    a_scroll: 4.0,
+                    video_track_h: 60.0,
+                    audio_track_h: 56.0,
+                    track_heights: Default::default(),
+                },
+            )]
+            .into(),
             playheads: [(seq, filmcraft_time::Tick(3 * filmcraft_time::TICKS_PER_SECOND))].into(),
         };
         for pretty in [true, false] {
@@ -406,6 +418,53 @@ mod tests {
         // unknown ids are not this crate's business (the editor checks them against the project)
         doc["view"] = serde_json::json!({"open_sequences": [424242]});
         assert_eq!(decode(&serde_json::to_vec(&doc).unwrap()).unwrap().view.unwrap().open_sequences, [ItemId(424242)]);
+    }
+
+    /// Task 9: Per-track heights round-trip in the saved project view, and an older layout JSON
+    /// with no `track_heights` field opens cleanly with empty per-track overrides.
+    #[test]
+    fn per_track_heights_round_trip() {
+        use filmcraft_project::{SequenceSettings, SequenceView};
+        let mut p = Project::new("Heights");
+        let seq = p.new_sequence("Sequence 01", SequenceSettings::default(), 3, 3, None);
+        let (v1, v2, a2) = {
+            let s = p.sequence(seq).unwrap();
+            (s.video_tracks[0].id, s.video_tracks[1].id, s.audio_tracks[1].id)
+        };
+        let view = ProjectView {
+            script_tabs: Default::default(),
+            open_sequences: vec![seq],
+            active_sequence: Some(seq),
+            sequences: [(
+                seq,
+                SequenceView {
+                    pps: 50.0,
+                    scroll: 2.0,
+                    v_scroll: 0.0,
+                    a_scroll: 0.0,
+                    video_track_h: 40.0,
+                    audio_track_h: 36.0,
+                    track_heights: [(v1, 112.0), (v2, 28.0), (a2, 94.0)].into(),
+                },
+            )]
+            .into(),
+            playheads: Default::default(),
+        };
+        for pretty in [true, false] {
+            let loaded = decode(&encode_with_view(&p, Some(&view), pretty)).unwrap();
+            assert_eq!(loaded.view.as_ref(), Some(&view));
+            let sv = &loaded.view.unwrap().sequences[&seq];
+            assert_eq!(sv.track_heights.get(&v1), Some(&112.0));
+            assert_eq!(sv.track_heights.get(&v2), Some(&28.0));
+            assert_eq!(sv.track_heights.get(&a2), Some(&94.0));
+        }
+        // Old project file with no `track_heights` key in SequenceView opens cleanly.
+        let mut doc: Value = serde_json::from_slice(&encode_with_view(&p, Some(&view), false)).unwrap();
+        doc["view"]["sequences"][seq.0.to_string()].as_object_mut().unwrap().remove("track_heights");
+        let old = decode(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let old_sv = &old.view.unwrap().sequences[&seq];
+        assert!(old_sv.track_heights.is_empty());
+        assert_eq!((old_sv.video_track_h, old_sv.audio_track_h), (40.0, 36.0));
     }
 
     /// A clip with unresolved "auto" points (NaN) is written with `null` coordinates. Such a file

@@ -165,26 +165,28 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
         if hrect.height() >= 40.0 {
             p.text(pos2(hrect.min.x + 94.0, hrect.min.y + 34.0), Align2::LEFT_CENTER, &tr.name, Tokens::ui(11.0), t.text_dim);
         }
-        // resize track height by dragging the header's bottom edge, or the outer edge of the top video
-        // track or the last audio track, which also reaches into the empty space past it
+        // resize this track's height by dragging its outer line: the top edge for a video track
+        // (video stacks upward from the divider) or the bottom edge for an audio track.
         let header_column = Rect::from_min_max(pos2(hrect.min.x, clip_rect.min.y), pos2(hrect.max.x, clip_rect.max.y));
-        let last_audio = r.kind == TrackKind::Audio && r.index + 1 == seq.audio_tracks.len();
-        let bottom = Rect::from_min_max(pos2(hrect.min.x, hrect.max.y - 3.0), pos2(hrect.max.x, hrect.max.y + 2.0));
-        let top = (r.kind == TrackKind::Video && r.index + 1 == seq.video_tracks.len())
-            .then(|| ("resizeTop", Rect::from_min_max(pos2(hrect.min.x, hrect.min.y - 2.0), pos2(hrect.max.x, hrect.min.y + 3.0)).intersect(header_column)));
-        for (name, edge) in std::iter::once(("resize", bottom.intersect(if last_audio { header_column } else { visible }))).chain(top) {
-            if edge.height() <= 0.0 {
-                continue;
+        let top_video = r.kind == TrackKind::Video && r.index + 1 == seq.video_tracks.len();
+        let edge = if r.kind == TrackKind::Video {
+            Rect::from_min_max(pos2(hrect.min.x, hrect.min.y - 2.0), pos2(hrect.max.x, hrect.min.y + 3.0)).intersect(header_column)
+        } else {
+            Rect::from_min_max(pos2(hrect.min.x, hrect.max.y - 3.0), pos2(hrect.max.x, hrect.max.y + 2.0)).intersect(header_column)
+        };
+        if edge.height() > 0.0 {
+            app.auto.add(&format!("timeline.track.{label}.resize"), edge, "Drag to change the track height");
+            if top_video {
+                app.auto.add(&format!("timeline.track.{label}.resizeTop"), edge, "Drag to change the track height");
             }
-            app.auto.add(&format!("timeline.track.{label}.{name}"), edge, "Drag to change the track height");
-            let eresp = ui.interact(edge, egui::Id::unique(("trackh", name, r.track.0)), Sense::drag());
+            let eresp = ui.interact(edge, egui::Id::unique(("trackh", r.track.0)), Sense::drag());
             if eresp.hovered() || eresp.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             }
             if eresp.dragged() {
                 let d = eresp.drag_delta().y * if r.kind == TrackKind::Video { -1.0 } else { 1.0 };
-                let h = if r.kind == TrackKind::Video { &mut app.ui.timeline.video_track_h } else { &mut app.ui.timeline.audio_track_h };
-                *h = (*h + d).clamp(22.0, 220.0);
+                let cur = app.ui.timeline.track_height(r.track, r.kind);
+                app.ui.timeline.set_track_height(r.track, (cur + d).clamp(22.0, 220.0));
             }
         }
         let resp = ui.interact(
@@ -193,8 +195,8 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
             Sense::click(),
         );
         if resp.double_clicked() {
-            let h = if r.kind == TrackKind::Video { &mut app.ui.timeline.video_track_h } else { &mut app.ui.timeline.audio_track_h };
-            *h = if *h < 50.0 { 64.0 } else { 30.0 };
+            let cur = app.ui.timeline.track_height(r.track, r.kind);
+            app.ui.timeline.set_track_height(r.track, if cur < 50.0 { 64.0 } else { 30.0 });
         }
     }
     // column separator

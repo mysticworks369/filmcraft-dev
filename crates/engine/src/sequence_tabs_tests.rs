@@ -20,7 +20,7 @@ fn three_tabs() -> (Session, [ItemId; 3]) {
 }
 
 fn view(pps: f64, scroll: f64) -> SequenceView {
-    SequenceView { pps, scroll, v_scroll: 12.0, a_scroll: 7.0, video_track_h: 90.0, audio_track_h: 40.0 }
+    SequenceView { pps, scroll, v_scroll: 12.0, a_scroll: 7.0, video_track_h: 90.0, audio_track_h: 40.0, track_heights: Default::default() }
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -192,7 +192,7 @@ fn a_damaged_view_in_a_project_file_is_cleaned_up_or_ignored() {
     assert_eq!(t.state.open_sequences, [c, b]);
     assert_eq!(t.state.active_sequence, Some(c), "an active tab that is not open: the first tab");
     assert_eq!(t.state.timeline_views.len(), 1);
-    let v = t.state.timeline_views[&b];
+    let v = &t.state.timeline_views[&b];
     assert!(v.pps <= 1e5 && v.scroll == 0.0 && v.v_scroll <= 1e6 && v.a_scroll == 0.0);
     assert!(v.video_track_h >= 8.0 && v.audio_track_h <= 600.0);
     // playheads: only sequences keep one, never before zero or past the bound, always on a frame

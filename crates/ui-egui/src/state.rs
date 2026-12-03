@@ -189,6 +189,10 @@ pub struct TimelineView {
     pub split: f32,
     pub video_track_h: f32,
     pub audio_track_h: f32,
+    /// Per-track height overrides (`TrackId.0 -> height`). Tracks not listed use
+    /// `video_track_h` / `audio_track_h`.
+    #[serde(default)]
+    pub track_heights: std::collections::BTreeMap<u64, f32>,
     pub header_w: f32,
     pub show_thumbnails: bool,
     /// Which frames a video clip shows while `show_thumbnails` is on (the wrench menu).
@@ -236,6 +240,20 @@ impl TimelineView {
         self.pps != self.target_pps || self.scroll != self.target_scroll
     }
 
+    /// Effective height of `id` (`kind`), falling back to the shared default height when no
+    /// per-track height has been set.
+    pub fn track_height(&self, id: filmcraft_project::TrackId, kind: filmcraft_project::TrackKind) -> f32 {
+        self.track_heights.get(&id.0).copied().unwrap_or(match kind {
+            filmcraft_project::TrackKind::Video => self.video_track_h,
+            filmcraft_project::TrackKind::Audio => self.audio_track_h,
+        })
+    }
+
+    /// Set the height of a single track without changing its siblings.
+    pub fn set_track_height(&mut self, id: filmcraft_project::TrackId, height: f32) {
+        self.track_heights.insert(id.0, height);
+    }
+
     /// Effective on-clip keyframe lane for a video clip. Frozen clips never expose an inert
     /// Speed curve; clips with an active speed ramp automatically show `Speed` unless switched.
     pub fn video_clip_lane(&self, it: &filmcraft_project::TrackItem) -> VideoClipLane {
@@ -256,6 +274,7 @@ impl Default for TimelineView {
             split: 0.5,
             video_track_h: 60.0,
             audio_track_h: 56.0,
+            track_heights: Default::default(),
             header_w: 204.0,
             show_thumbnails: true,
             thumbnail_mode: ThumbnailMode::Head,
