@@ -26,3 +26,65 @@ pub fn raise_without_focus() -> bool {
         false
     }
 }
+
+/// Raises all visible FilmCraft windows together when the user returns to FilmCraft from another
+/// macOS application, so undocked floating panel windows come back on top of both the other app
+/// and the main editor window instead of staying buried behind them.
+pub struct ActivationRaiser {
+    #[cfg(target_os = "macos")]
+    was_active: bool,
+}
+
+impl ActivationRaiser {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            was_active: true,
+        }
+    }
+
+    pub fn poll(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let active = app.isActive();
+            if !active {
+                self.was_active = false;
+                return;
+            }
+            if self.was_active {
+                return;
+            }
+            self.was_active = true;
+            let windows = app.windows();
+            let normal: Vec<_> = windows.iter().filter(|w| w.isVisible() && !w.isMiniaturized() && w.level() == 0).collect();
+            if normal.len() < 2 {
+                return;
+            }
+            let main_win = app.mainWindow();
+            let key_win = app.keyWindow();
+            let is_same = |a: &objc2_app_kit::NSWindow, b: &Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>| {
+                b.as_deref().is_some_and(|other| std::ptr::eq(a, other))
+            };
+            // Bring the main workspace window forward first so undocked floating windows sit on
+            // top of it (and above the previously active app).
+            for w in &normal {
+                if is_same(w, &main_win) {
+                    w.orderFront(None);
+                }
+            }
+            for w in &normal {
+                if !is_same(w, &main_win) && !is_same(w, &key_win) {
+                    w.orderFront(None);
+                }
+            }
+            // If the user clicked a specific floating window, keep it frontmost.
+            for w in &normal {
+                if is_same(w, &key_win) && !is_same(w, &main_win) {
+                    w.orderFront(None);
+                }
+            }
+        }
+    }
+}

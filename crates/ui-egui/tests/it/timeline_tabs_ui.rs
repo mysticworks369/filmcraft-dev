@@ -395,3 +395,28 @@ fn two_timelines_copy_between_sequences() {
     assert!(v1_start1 > v1_start0, "same-panel move shifted clip right: {v1_start0:?} -> {v1_start1:?}");
     assert_eq!(*d.app().session.project.sequence(ItemId(seq2)).unwrap(), dst_after_lock, "same-panel move left seq2 untouched");
 }
+
+#[test]
+fn dragging_a_sequence_tab_downward_splits_second_timeline() {
+    use filmcraft_ui_egui::dock::LayoutExt as _;
+    let mut d = Driver::new();
+    let seq1 = d.active();
+    let seq2 = d.new_sequence("Selects");
+    // Focus seq1 first, then drag seq2's tab down onto the bottom half of the Timeline.
+    d.click(&format!("timeline.tab.{seq1}"));
+    d.frames(3);
+    assert!(!d.app().ui.dock.contains(&filmcraft_ui_egui::dock::PanelKind::Timeline2));
+
+    let tab = d.rect(&format!("timeline.tab.{seq2}")).unwrap();
+    let tl = d.rect("panel.Timeline").unwrap();
+    let from_x = tab[0] + tab[2] * 0.5;
+    let from_y = tab[1] + tab[3] * 0.5;
+    let to_x = tl[0] + tl[2] * 0.5;
+    let to_y = tl[1] + tl[3] * 0.80;
+    d.ok("ui.drag", json!({"from": {"x": from_x, "y": from_y}, "to": {"x": to_x, "y": to_y}, "steps": 10}));
+    d.frames(5);
+
+    assert!(d.app().ui.dock.is_visible(filmcraft_ui_egui::dock::PanelKind::Timeline2), "Second Timeline should open on drop");
+    assert_eq!(d.app().ui.timeline1_sequence, Some(seq1), "Timeline 1 should keep the original sequence");
+    assert_eq!(d.app().ui.timeline2_sequence, Some(seq2), "Timeline 2 should show the dragged sequence");
+}

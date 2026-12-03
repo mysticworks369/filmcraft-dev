@@ -738,6 +738,8 @@ pub trait LayoutExt {
     /// Dock [`PanelKind::Timeline2`] stacked below [`PanelKind::Timeline`] so both sequences are
     /// visible at once (#4682).
     fn open_stacked_timeline(&mut self);
+    /// Dock or float [`PanelKind::Timeline2`] at `edge` relative to [`PanelKind::Timeline`] (#4682).
+    fn open_split_timeline(&mut self, edge: SeqSplitEdge, float_rect: Option<Rect>);
     /// Add a panel as a tab next to `near` (else Project, Program or the first docked panel).
     fn open_near(&mut self, panel: PanelKind, near: PanelKind);
 }
@@ -780,18 +782,38 @@ impl LayoutExt for Layout {
         if self.contains(&PanelKind::Timeline2) {
             return;
         }
-        fn split_under(n: &mut Node<PanelKind>) -> bool {
+        self.open_split_timeline(SeqSplitEdge::Bottom, None);
+    }
+
+    fn open_split_timeline(&mut self, edge: SeqSplitEdge, float_rect: Option<Rect>) {
+        if self.contains(&PanelKind::Timeline2) {
+            let _ = self.apply(Action::close(PanelKind::Timeline2));
+        }
+        if edge == SeqSplitEdge::Float {
+            let id = self.fresh_window_id();
+            let r = float_rect.unwrap_or_else(|| Rect::from_min_size(pos2(120.0, 220.0), vec2(760.0, 320.0)));
+            self.floating.push(Floating::single(id, vec![PanelKind::Timeline2], 0, r));
+            return;
+        }
+        fn split_around(n: &mut Node<PanelKind>, edge: SeqSplitEdge) -> bool {
             match n {
                 Node::Tabs { panels, .. } if panels.contains(&PanelKind::Timeline) => {
-                    let top = std::mem::replace(n, tabs(&[PanelKind::Timeline2], 0));
-                    *n = vsplit(SplitSize::Ratio(0.5), top, tabs(&[PanelKind::Timeline2], 0));
+                    let existing = std::mem::replace(n, tabs(&[PanelKind::Timeline2], 0));
+                    let second = tabs(&[PanelKind::Timeline2], 0);
+                    *n = match edge {
+                        SeqSplitEdge::Top => vsplit(SplitSize::Ratio(0.5), second, existing),
+                        SeqSplitEdge::Bottom => vsplit(SplitSize::Ratio(0.5), existing, second),
+                        SeqSplitEdge::Left => hsplit(SplitSize::Ratio(0.5), second, existing),
+                        SeqSplitEdge::Right => hsplit(SplitSize::Ratio(0.5), existing, second),
+                        SeqSplitEdge::Float => existing,
+                    };
                     true
                 }
-                Node::Split { first, second, .. } => split_under(first) || split_under(second),
+                Node::Split { first, second, .. } => split_around(first, edge) || split_around(second, edge),
                 _ => false,
             }
         }
-        if !self.root.as_mut().is_some_and(split_under) {
+        if !self.root.as_mut().is_some_and(|root| split_around(root, edge)) {
             self.open_near(PanelKind::Timeline2, PanelKind::Timeline);
         }
     }
@@ -821,6 +843,16 @@ impl SeqTabs {
     }
 }
 
+/// Where a torn-off sequence tab should split/dock the Second Timeline (#4682).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeqSplitEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Float,
+}
+
 /// What the sequence tabs ask for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SeqAction {
@@ -828,6 +860,14 @@ pub enum SeqAction {
     Close(u64),
     /// A sequence tab was dragged past a neighbour: its new place among the sequence tabs.
     Move(u64, usize),
+    /// A sequence tab was pulled off the tab strip to split or undock the Second Timeline.
+    SplitDrag {
+        id: u64,
+        name: String,
+        prev_active: Option<u64>,
+        pos: egui::Pos2,
+        released: bool,
+    },
     /// A right click: show that sequence and open the Timeline's panel menu there.
     Menu(u64, egui::Pos2),
 }
@@ -997,6 +1037,13 @@ pub fn sequence_tabs_prefixed(
     } else {
         ui.ctx().data_mut(|d| d.remove::<f32>(wheel_id));
     }
+    let split_drag_id = egui::Id::unique((prefix, "seq-split-drag"));
+    let mut active_split_drag = ui.ctx().data(|d| d.get_temp::<(u64, Option<u64>)>(split_drag_id));
+    let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    if escape && active_split_drag.is_some() {
+        active_split_drag = None;
+        ui.ctx().data_mut(|d| d.remove::<(u64, Option<u64>)>(split_drag_id));
+    }
     let mut x = strip.min.x + DocumentTab::STRIP_INSET;
     let mut tab_responses = Vec::new();
     for (i, (id, name)) in seqs.open.iter().enumerate().take(last + 1).skip(first) {
@@ -1016,8 +1063,36 @@ pub fn sequence_tabs_prefixed(
                 closed = true;
             }
         }
+        if resp.drag_started_by(egui::PointerButton::Primary) && !closed && seqs.open.len() >= 2 {
+            // Remember which sequence was active before this drag started so splitting keeps it in Timeline 1.
+            ui.ctx().data_mut(|d| d.insert_temp(split_drag_id.with("prev"), seqs.active));
+        }
         if (resp.clicked() || resp.drag_started_by(egui::PointerButton::Primary)) && !closed && !is_active {
             actions.push(SeqAction::Open(*id));
+        }
+        if !closed && seqs.open.len() >= 2 {
+            let torn_off = active_split_drag.is_some_and(|(drag_id, _)| drag_id == *id);
+            if resp.dragged_by(egui::PointerButton::Primary)
+                && let Some(pos) = ui.ctx().pointer_latest_pos().or_else(|| resp.interact_pointer_pos())
+            {
+                let outside_strip = pos.y < strip.min.y - 16.0 || pos.y > strip.max.y + 16.0;
+                if torn_off || outside_strip {
+                    let prev_active =
+                        active_split_drag.map(|(_, p)| p).unwrap_or_else(|| ui.ctx().data(|d| d.get_temp::<Option<u64>>(split_drag_id.with("prev"))).flatten());
+                    active_split_drag = Some((*id, prev_active));
+                    ui.ctx().data_mut(|d| d.insert_temp(split_drag_id, (*id, prev_active)));
+                    actions.push(SeqAction::SplitDrag { id: *id, name: name.clone(), prev_active, pos, released: false });
+                }
+            } else if resp.drag_stopped_by(egui::PointerButton::Primary) && torn_off {
+                let prev_active = active_split_drag.and_then(|(_, p)| p);
+                active_split_drag = None;
+                ui.ctx().data_mut(|d| {
+                    d.remove::<(u64, Option<u64>)>(split_drag_id);
+                    d.remove::<Option<u64>>(split_drag_id.with("prev"));
+                });
+                let pos = ui.ctx().pointer_latest_pos().or_else(|| resp.interact_pointer_pos()).unwrap_or(tab_rect.center());
+                actions.push(SeqAction::SplitDrag { id: *id, name: name.clone(), prev_active, pos, released: true });
+            }
         }
         if resp.middle_clicked() {
             actions.push(SeqAction::Close(*id));
@@ -1034,7 +1109,8 @@ pub fn sequence_tabs_prefixed(
         tab_responses.push(resp);
         x += w + DocumentTab::GAP;
     }
-    if let Some((from, to)) = document_tab_drag(&tab_responses, first)
+    if active_split_drag.is_none()
+        && let Some((from, to)) = document_tab_drag(&tab_responses, first)
         && let Some((id, _)) = seqs.open.get(from)
     {
         actions.push(SeqAction::Move(*id, to));

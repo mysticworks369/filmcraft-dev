@@ -892,3 +892,98 @@ fn clear_selected_keyframes_by_menu_and_key() {
     d.frames(3);
     assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).is_none(), "Timeline Delete removed the clip");
 }
+
+#[test]
+fn effect_controls_zoom_and_pan_bar() {
+    let (mut d, clip) = Driver::demo();
+    // Place two tightly clustered Scale keyframes near the middle of the clip.
+    d.seek(2.0);
+    d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "scale", "value": 100.0, "keyframe": true}));
+    d.seek(2.5);
+    d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "scale", "value": 120.0, "keyframe": true}));
+    d.frames(3);
+    let keys = d.parameter(&clip, "motion", "scale").keyframes;
+    let id0 = format!("effectControls.motion.scale.keyframe.{}", keys[0].time.0);
+    let id1 = format!("effectControls.motion.scale.keyframe.{}", keys[1].time.0);
+    let dist_full = (d.rect(&id1)[0] - d.rect(&id0)[0]).abs();
+    assert!(dist_full > 1.0);
+
+    // Click + twice to zoom in; keyframes spread further apart horizontally.
+    d.click("effectControls.zoomIn");
+    d.click("effectControls.zoomIn");
+    d.frames(3);
+    let (s_zoom, e_zoom) = d.harness.state().ui.effect_controls_view;
+    assert!(e_zoom - s_zoom < 0.7, "zooming in narrowed view span: {s_zoom}..{e_zoom}");
+    let dist_zoomed = (d.rect(&id1)[0] - d.rect(&id0)[0]).abs();
+    assert!(dist_zoomed > dist_full * 1.4, "keyframes spread apart when zoomed: {dist_full} -> {dist_zoomed}");
+
+    // Drag the zoom thumb left to pan, shifting the view window.
+    let thumb = d.rect("effectControls.zoomThumb");
+    let tx = thumb[0] + thumb[2] * 0.5;
+    let ty = thumb[1] + thumb[3] * 0.5;
+    d.ok("ui.drag", json!({"from": {"x": tx, "y": ty}, "to": {"x": tx - 30.0, "y": ty}, "steps": 5}));
+    d.frames(3);
+    let (s_pan, _) = d.harness.state().ui.effect_controls_view;
+    assert!(s_pan < s_zoom, "dragging thumb left panned start earlier: {s_zoom} -> {s_pan}");
+
+    // Double-click track resets to full clip fit (0..1).
+    d.frames(30);
+    let track = d.rect("effectControls.zoomTrack");
+    d.ok("ui.click", json!({"x": track[0] + track[2] - 4.0, "y": track[1] + track[3] * 0.5, "count": 2}));
+    d.frames(3);
+    let (s_fit, e_fit) = d.harness.state().ui.effect_controls_view;
+    assert!((s_fit - 0.0).abs() < 1e-6 && (e_fit - 1.0).abs() < 1e-6, "double-click reset to full fit: {s_fit}..{e_fit}");
+}
+
+#[test]
+fn motion_path_drag_linear_and_spatial_bezier() {
+    let (mut d, clip) = Driver::demo();
+    // Place two Position keyframes across the clip so the Program monitor draws the motion path.
+    d.seek(0.5);
+    d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "position", "value": [320.0, 540.0], "keyframe": true}));
+    d.seek(2.5);
+    d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "position", "value": [1600.0, 540.0], "keyframe": true}));
+    d.seek(1.5);
+    d.frames(4);
+
+    let keys = d.parameter(&clip, "motion", "position").keyframes;
+    assert_eq!(keys.len(), 2);
+    let kf0_id = format!("program.motionPath.{}.keyframe.{}", clip.id, keys[0].time.0);
+    let kf0_rect = d.rect(&kf0_id);
+
+    // 1. Drag the first keyframe square on the Program monitor → moves Position in 1 undo step.
+    let undo0 = d.harness.state().session.history.undo.len();
+    let x0 = kf0_rect[0] + kf0_rect[2] * 0.5;
+    let y0 = kf0_rect[1] + kf0_rect[3] * 0.5;
+    d.ok("ui.drag", json!({"from": {"x": x0, "y": y0}, "to": {"x": x0 + 25.0, "y": y0 - 20.0}, "steps": 6}));
+    d.frames(3);
+    let moved = d.parameter(&clip, "motion", "position").keyframes[0].value.as_vec2().unwrap();
+    assert!(moved.x > 330.0 && moved.y < 530.0, "dragging keyframe square moved position: {moved:?}");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo0 + 1, "drag is 1 undo step");
+
+    // 2. Right-click the keyframe square → switch to Spatial Bezier, exposing its .out handle.
+    d.right_click(&kf0_id);
+    d.click("program.motionPath.menu.bezier");
+    d.frames(3);
+    let kf0_after_bez = d.parameter(&clip, "motion", "position").keyframes[0].clone();
+    assert_eq!(kf0_after_bez.spatial, filmcraft_project::SpatialInterpolation::Bezier);
+    let out_id = format!("{kf0_id}.out");
+    let out_rect = d.rect(&out_id);
+
+    // 3. Drag the amber Spatial Bezier handle upward → bends the midpoint position off the straight line.
+    let mid_before = d.parameter(&clip, "motion", "position").vec2_at(Tick((keys[0].time.0 + keys[1].time.0) / 2));
+    let hx = out_rect[0] + out_rect[2] * 0.5;
+    let hy = out_rect[1] + out_rect[3] * 0.5;
+    d.ok("ui.drag", json!({"from": {"x": hx, "y": hy}, "to": {"x": hx, "y": hy - 40.0}, "steps": 6}));
+    d.frames(3);
+    let mid_after = d.parameter(&clip, "motion", "position").vec2_at(Tick((keys[0].time.0 + keys[1].time.0) / 2));
+    assert!(mid_after.y < mid_before.y - 10.0, "dragging spatial handle curved path upward: {mid_before:?} -> {mid_after:?}");
+
+    // 4. Switch back to Spatial: Linear → straightens the segment again.
+    d.right_click(&kf0_id);
+    d.click("program.motionPath.menu.linear");
+    d.frames(3);
+    let kf0_lin = d.parameter(&clip, "motion", "position").keyframes[0].clone();
+    assert_eq!(kf0_lin.spatial, filmcraft_project::SpatialInterpolation::Linear);
+    assert!(d.find(&out_id).is_none(), "Linear hides spatial Bezier handle");
+}

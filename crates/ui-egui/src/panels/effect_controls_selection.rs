@@ -58,6 +58,7 @@ pub(crate) struct Interaction {
     area: Rect,
     background: Response,
     cancelled: bool,
+    view_span: f64,
 }
 
 fn limits(app: &FilmcraftApp, keys: &[KeyframeRef]) -> Option<(i64, i64)> {
@@ -106,7 +107,7 @@ fn update(group: &mut Group, points: &[Point], pos: Pos2, shift: bool, playhead:
 impl Interaction {
     /// Begin keyframe selection for `clip`: reset on a clip change, cancel a gesture on Escape, start a Shift marquee from the existing selection, and keep
     /// gestures as UI-only previews.
-    pub(crate) fn begin(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect, clip: u64) -> Self {
+    pub(crate) fn begin(app: &mut FilmcraftApp, ui: &mut egui::Ui, area: Rect, clip: u64, view_span: f64) -> Self {
         let mut state = ui.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
         if state.clip != clip {
             state = State { clip, ..Default::default() };
@@ -141,7 +142,7 @@ impl Interaction {
                 None => {}
             }
         }
-        Self { state, points: Vec::new(), area, background, cancelled }
+        Self { state, points: Vec::new(), area, background, cancelled, view_span: view_span.clamp(0.02, 1.0) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -169,7 +170,7 @@ impl Interaction {
             }
         }
         let time = super::timeline_time_of(it, key.time);
-        let pixels_per_tick = f64::from(lane.width().max(1.0)) / it.duration.0.max(1) as f64;
+        let pixels_per_tick = f64::from(lane.width().max(1.0)) / (it.duration.0.max(1) as f64 * self.view_span);
         // A disabled row's keyframes (Scale Width under Uniform Scale) can't be marquee-selected either.
         if ui.is_enabled() && self.area.contains(rect.center()) && ui.clip_rect().contains(rect.center()) {
             self.points.push(Point { key: key.clone(), rect, time, pixels_per_tick, interp });

@@ -21,7 +21,7 @@ use craft_ui::runtime::windows::ResizeEdge;
 use egui::{Rect, Sense, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
 
-use crate::dock::{self, LayoutExt as _, PanelKind, SeqAction, SeqTabs};
+use crate::dock::{self, LayoutExt as _, PanelKind, SeqAction, SeqSplitEdge, SeqTabs};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
 use crate::{FilmcraftApp, panels};
@@ -472,6 +472,12 @@ impl FilmcraftApp {
         let output = area.show(&mut child);
         let FilmPanels { seq_actions, mut menu, seq_menu_viewport, bodies, pressed, .. } = panels;
         self.dock_specs = specs;
+        let tl_split_rect = bodies
+            .iter()
+            .filter(|(p, _, _)| p.is_timeline())
+            .map(|(_, r, _)| *r)
+            .reduce(Rect::union)
+            .unwrap_or_else(|| Rect::from_min_max(egui::pos2(body.min.x, body.center().y), body.max));
         ctx.data_mut(|data| data.insert_temp(bodies_id(), bodies));
         self.dock_windows = output.windows;
         self.register_dock_sources(&ctx, &output.sources);
@@ -542,6 +548,24 @@ impl FilmcraftApp {
                     self.session.execute("sequence.close", json!({"item": id}))
                 }
                 SeqAction::Move(id, index) => self.session.execute("sequence.moveTab", json!({"item": id, "index": index})),
+                SeqAction::SplitDrag { id, name, prev_active, pos, released } => {
+                    let force_float = ctx.input(|i| i.modifiers.command);
+                    let (edge, zone) = seq_split_edge(tl_split_rect, body, pos, force_float);
+                    if !released {
+                        paint_seq_split_overlay(&ctx, tl_split_rect, zone, edge, pos, &name, &t);
+                    } else {
+                        let first_seq = prev_active
+                            .filter(|&p| p != id)
+                            .or_else(|| self.session.state.open_sequences.iter().copied().map(|i| i.0).find(|&other| other != id).or(Some(id)));
+                        self.ui.timeline1_sequence = first_seq;
+                        self.ui.timeline2_sequence = Some(id);
+                        let float_rect = (edge == SeqSplitEdge::Float).then(|| Rect::from_center_size(pos, vec2(760.0, 320.0)));
+                        self.ui.dock.open_split_timeline(edge, float_rect);
+                        self.sync_live();
+                        self.focus_timeline_pane(PanelKind::Timeline2, Some(filmcraft_project::ItemId(id)));
+                    }
+                    Ok(Value::Null)
+                }
                 SeqAction::Menu(id, pos) => {
                     menu = Some((pane, pos, seq_menu_viewport));
                     self.focus_timeline_pane(pane, Some(filmcraft_project::ItemId(id)));
@@ -792,13 +816,62 @@ fn tab_group(layout: &Layout<PanelKind>, panel: PanelKind) -> Option<Vec<PanelKi
     layout.root.as_ref().and_then(|root| find(root, panel))
 }
 
+/// Map a dragged sequence tab's pointer position to a Premiere-style split zone (`Top`, `Bottom`,
+/// `Left`, `Right`, or `Float`) and its preview highlight rectangle.
+fn seq_split_edge(tl_rect: Rect, workspace_rect: Rect, pos: egui::Pos2, force_float: bool) -> (SeqSplitEdge, Rect) {
+    if force_float || !workspace_rect.contains(pos) || !tl_rect.expand(24.0).contains(pos) {
+        return (SeqSplitEdge::Float, Rect::from_center_size(pos, vec2(170.0, 38.0)));
+    }
+    let rx = ((pos.x - tl_rect.min.x) / tl_rect.width().max(1.0)).clamp(0.0, 1.0);
+    let ry = ((pos.y - tl_rect.min.y) / tl_rect.height().max(1.0)).clamp(0.0, 1.0);
+    let mid_x = tl_rect.center().x;
+    let mid_y = tl_rect.center().y;
+    if ry > 0.58 {
+        (SeqSplitEdge::Bottom, Rect::from_min_max(egui::pos2(tl_rect.min.x, mid_y), tl_rect.max))
+    } else if ry < 0.30 {
+        (SeqSplitEdge::Top, Rect::from_min_max(tl_rect.min, egui::pos2(tl_rect.max.x, mid_y)))
+    } else if rx < 0.32 {
+        (SeqSplitEdge::Left, Rect::from_min_max(tl_rect.min, egui::pos2(mid_x, tl_rect.max.y)))
+    } else if rx > 0.68 {
+        (SeqSplitEdge::Right, Rect::from_min_max(egui::pos2(mid_x, tl_rect.min.y), tl_rect.max))
+    } else {
+        (SeqSplitEdge::Bottom, Rect::from_min_max(egui::pos2(tl_rect.min.x, mid_y), tl_rect.max))
+    }
+}
+
+/// Paint Premiere-style translucent drop-zone highlight and floating sequence tab ghost while
+/// dragging a sequence tab off the strip.
+fn paint_seq_split_overlay(ctx: &egui::Context, tl_rect: Rect, zone: Rect, edge: SeqSplitEdge, pos: egui::Pos2, name: &str, t: &Tokens) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("seq-split-overlay")));
+    let is_float = edge == SeqSplitEdge::Float;
+    let accent = if is_float { egui::Color32::from_rgb(245, 166, 35) } else { t.accent };
+    if !is_float {
+        painter.rect_stroke(tl_rect, 2.0, Stroke::new(1.0, t.accent.gamma_multiply(0.45)), StrokeKind::Inside);
+    }
+    painter.rect_filled(zone, 4.0, accent.gamma_multiply(0.24));
+    painter.rect_stroke(zone, 4.0, Stroke::new(2.0, accent), StrokeKind::Inside);
+    let hint = match edge {
+        SeqSplitEdge::Top => tl!("Split Above"),
+        SeqSplitEdge::Bottom => tl!("Split Below (Stacked Timelines)"),
+        SeqSplitEdge::Left => tl!("Split Left"),
+        SeqSplitEdge::Right => tl!("Split Right"),
+        SeqSplitEdge::Float => tl!("Undock Floating Timeline"),
+    };
+    painter.text(zone.center(), egui::Align2::CENTER_CENTER, hint, Tokens::semibold(12.5), egui::Color32::WHITE);
+    let ghost_galley = painter.layout_no_wrap(name.to_string(), Tokens::semibold(11.5), egui::Color32::WHITE);
+    let ghost = Rect::from_min_size(pos + vec2(12.0, 12.0), ghost_galley.size() + vec2(18.0, 10.0));
+    painter.rect_filled(ghost, 4.0, t.panel_bg.gamma_multiply(0.95));
+    painter.rect_stroke(ghost, 4.0, Stroke::new(1.25, accent), StrokeKind::Inside);
+    painter.galley(ghost.min + vec2(9.0, 5.0), ghost_galley, egui::Color32::WHITE);
+}
+
 #[cfg(test)]
 mod tests {
     use craft_behavior::dock::{Action, DockEdge, Node, SplitSize, Target};
     use craft_behavior::flow::Axis;
 
-    use super::tab_group;
-    use crate::dock::{Layout, PanelKind};
+    use super::{seq_split_edge, tab_group};
+    use crate::dock::{Layout, LayoutExt as _, PanelKind, SeqSplitEdge};
 
     /// The Timeline beside a dock column holding Properties and Program, that group minimized or
     /// the column collapsed to icons as asked.
@@ -827,5 +900,27 @@ mod tests {
             {"panel": "Properties", "open": false, "height": null}, {"panel": "Program", "open": false, "height": null}]}}, "floating": []}))
         .unwrap();
         assert_eq!(tab_group(&accordion, PanelKind::Program), None, "an accordion");
+    }
+
+    #[test]
+    fn sequence_tab_split_edges_and_layout_placement() {
+        let ws = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 800.0));
+        let tl = egui::Rect::from_min_max(egui::pos2(200.0, 400.0), egui::pos2(1100.0, 780.0));
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(600.0, 700.0), false).0, SeqSplitEdge::Bottom);
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(600.0, 440.0), false).0, SeqSplitEdge::Top);
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(280.0, 560.0), false).0, SeqSplitEdge::Left);
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(1000.0, 560.0), false).0, SeqSplitEdge::Right);
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(600.0, 120.0), false).0, SeqSplitEdge::Float);
+        assert_eq!(seq_split_edge(tl, ws, egui::pos2(600.0, 700.0), true).0, SeqSplitEdge::Float);
+
+        let mut layout = Layout::default();
+        for edge in [SeqSplitEdge::Bottom, SeqSplitEdge::Top, SeqSplitEdge::Left, SeqSplitEdge::Right] {
+            layout.open_split_timeline(edge, None);
+            assert!(layout.is_docked(PanelKind::Timeline2), "{edge:?} should dock Timeline2");
+            assert!(layout.floating.is_empty(), "{edge:?} should not float");
+        }
+        layout.open_split_timeline(SeqSplitEdge::Float, None);
+        assert!(!layout.is_docked(PanelKind::Timeline2), "Float should undock Timeline2");
+        assert!(layout.floating.iter().any(|w| w.contains(&PanelKind::Timeline2)));
     }
 }
