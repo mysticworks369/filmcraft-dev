@@ -194,11 +194,8 @@ fn write_flash_mov(path: &Path) {
     let q = p.sequence_mut(seq).unwrap();
     q.video_tracks[0].items.push(v);
     q.audio_tracks[0].items.push(a);
-    let settings = filmcraft_export::ExportSettings {
-        format: filmcraft_export::Format::ProRes,
-        path: path.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let settings =
+        filmcraft_export::ExportSettings { format: filmcraft_export::Format::ProRes, path: path.to_string_lossy().into_owned(), ..Default::default() };
     let provider = move |id: ItemId| (id == item).then(|| src.clone());
     filmcraft_export::export(&Arc::new(p), seq, &settings, &provider, &Default::default()).unwrap();
 }
@@ -224,11 +221,7 @@ fn write_music_wav(path: &Path) {
     let r = TimeRange::new(Tick::ZERO, RATE.tick_of(SOURCE_FRAMES));
     let a = p.make_track_item(item, TrackKind::Audio, Tick::ZERO, r, RATE).unwrap();
     p.sequence_mut(seq).unwrap().audio_tracks[0].items.push(a);
-    let settings = filmcraft_export::ExportSettings {
-        format: filmcraft_export::Format::Wav,
-        path: path.to_string_lossy().into_owned(),
-        ..Default::default()
-    };
+    let settings = filmcraft_export::ExportSettings { format: filmcraft_export::Format::Wav, path: path.to_string_lossy().into_owned(), ..Default::default() };
     let provider = move |id: ItemId| (id == item).then(|| src.clone());
     filmcraft_export::export(&Arc::new(p), seq, &settings, &provider, &Default::default()).unwrap();
 }
@@ -315,52 +308,19 @@ fn independent_eased_media_for_timeline(t_frames: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
-#[test]
-fn remap_picture_sound_and_reopen() {
-    let dir = crate::media_test_util::tmp_dir("time-remap-acceptance");
-    let cam_mov = dir.join("camera.mov");
-    let music_wav = dir.join("music.wav");
-    write_flash_mov(&cam_mov);
-    write_music_wav(&music_wav);
-
-    let mut s = Session::default();
-    let imp = s
-        .execute("file.import", json!({"paths": [cam_mov.to_string_lossy(), music_wav.to_string_lossy()]}))
-        .unwrap();
-    let items = imp["items"].as_array().unwrap();
-    let cam_item = ItemId(items[0].as_u64().unwrap());
-    let music_item = ItemId(items[1].as_u64().unwrap());
-
-    s.execute(
-        "file.newSequence",
-        json!({"name": "Remap", "width": W, "height": H, "fps": 30, "sampleRate": SR, "video": 1, "audio": 2}),
-    )
-    .unwrap();
+fn check_constant_speed_and_hold(s: &mut Session, cam_item: ItemId) -> ItemId {
+    s.execute("file.newSequence", json!({"name": "Remap", "width": W, "height": H, "fps": 30, "sampleRate": SR, "video": 1, "audio": 2})).unwrap();
     let seq_id = s.state.active_sequence.unwrap();
 
-    // -------------------------------------------------------------------------
     // 1. Constant 200% via time_remap: 120-frame source fills 60 timeline frames,
     //    and a neighbor clip at frame 130 stays untouched (non-ripple).
-    // -------------------------------------------------------------------------
-    s.execute(
-        "timeline.place",
-        json!({"item": cam_item.0, "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(120).0}),
-    )
-    .unwrap();
-    s.execute(
-        "timeline.place",
-        json!({"item": cam_item.0, "frame": 130, "sourceIn": 0, "duration": RATE.tick_of(15).0}),
-    )
-    .unwrap();
+    s.execute("timeline.place", json!({"item": cam_item.0, "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(120).0})).unwrap();
+    s.execute("timeline.place", json!({"item": cam_item.0, "frame": 130, "sourceIn": 0, "duration": RATE.tick_of(15).0})).unwrap();
     let (v_clip, a_clip, neighbor_v) = {
         let q = s.active_sequence().unwrap();
         (q.video_tracks[0].items[0].id, q.audio_tracks[0].items[0].id, q.video_tracks[0].items[1].id)
     };
-    s.execute(
-        "effects.setParam",
-        json!({"clip": v_clip.0, "effect": "time_remap", "param": "speed", "value": 200.0}),
-    )
-    .unwrap();
+    s.execute("effects.setParam", json!({"clip": v_clip.0, "effect": "time_remap", "param": "speed", "value": 200.0})).unwrap();
     {
         let q = s.active_sequence().unwrap();
         q.check().unwrap();
@@ -371,69 +331,43 @@ fn remap_picture_sound_and_reopen() {
         assert_eq!(a.duration, RATE.tick_of(60), "linked camera audio follows 200% duration");
         assert_eq!(nb.start, RATE.tick_of(130), "neighbor clip must not move (non-ripple)");
     }
-    // Check preview frame at timeline frame 30 shows source frame 60 (within 1 source frame).
-    let (_, _, rgba30) = crate::media_test_util::frame_rgba(&mut s, 30, 1.0);
+    let (_, _, rgba30) = crate::media_test_util::frame_rgba(s, 30, 1.0);
     assert!((decode_frame_number(&rgba30) - 60).abs() <= 1, "200% midpoint frame");
 
-    // -------------------------------------------------------------------------
     // 2. 30-frame freeze hold shows the exact same picture on every frame.
-    // -------------------------------------------------------------------------
     s.execute("edit.undo", json!({})).unwrap();
     s.execute("timeline.select", json!({"clips": [v_clip.0]})).unwrap();
     s.execute("playhead.set", json!({"frame": 25})).unwrap();
-    let hold_res = s
-        .execute("clip.insertFrameHoldSegment", json!({"clip": v_clip.0, "time": RATE.tick_of(25).0, "seconds": 1.0}))
-        .unwrap();
+    let hold_res = s.execute("clip.insertFrameHoldSegment", json!({"clip": v_clip.0, "time": RATE.tick_of(25).0, "seconds": 1.0})).unwrap();
     let hold_id = ClipId(hold_res["clip"].as_u64().unwrap());
     let hold_item = s.active_sequence().unwrap().find_item(hold_id).unwrap().1.clone();
     assert_eq!(hold_item.start, RATE.tick_of(25));
     assert_eq!(hold_item.duration, RATE.tick_of(30), "1.0 s at 30 fps = 30-frame hold");
     for f in 0..30 {
-        let (_, _, rgba) = crate::media_test_util::frame_rgba(&mut s, 25 + f, 1.0);
+        let (_, _, rgba) = crate::media_test_util::frame_rgba(s, 25 + f, 1.0);
         assert_eq!(decode_frame_number(&rgba), 25, "hold frame {f} must stay frozen on source frame 25");
     }
+    seq_id
+}
 
-    // -------------------------------------------------------------------------
-    // 3. Eased speed ramp + linked camera sound + independent music track:
-    //    check 5 positions on the ramp, 5+ flash/pulse pairs (including post-ramp),
-    //    in BOTH preview AND real decoded export!
-    // -------------------------------------------------------------------------
-    s.execute(
-        "file.newSequence",
-        json!({"name": "EasedRamp", "width": W, "height": H, "fps": 30, "sampleRate": SR, "video": 1, "audio": 2}),
-    )
-    .unwrap();
+fn setup_eased_ramp_sequence(s: &mut Session, cam_item: ItemId, music_item: ItemId) -> (ItemId, ClipId, ClipId, f64, f64) {
+    s.execute("file.newSequence", json!({"name": "EasedRamp", "width": W, "height": H, "fps": 30, "sampleRate": SR, "video": 1, "audio": 2})).unwrap();
     let ramp_seq_id = s.state.active_sequence.unwrap();
-    // Place full 150-frame camera clip (linked V1 + A1) and independent 150-frame music on A2.
-    s.execute(
-        "timeline.place",
-        json!({"item": cam_item.0, "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(SOURCE_FRAMES).0}),
-    )
-    .unwrap();
-    s.execute(
-        "timeline.place",
-        json!({"item": music_item.0, "track": "A2", "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(SOURCE_FRAMES).0}),
-    )
-    .unwrap();
+    s.execute("timeline.place", json!({"item": cam_item.0, "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(SOURCE_FRAMES).0})).unwrap();
+    s.execute("timeline.place", json!({"item": music_item.0, "track": "A2", "frame": 0, "sourceIn": 0, "duration": RATE.tick_of(SOURCE_FRAMES).0})).unwrap();
     let (rv, ra, music_clip) = {
         let q = s.active_sequence().unwrap();
         (q.video_tracks[0].items[0].id, q.audio_tracks[0].items[0].id, q.audio_tracks[1].items[0].id)
     };
-    // Pan camera audio hard left (channel 0) so camera pulses live on L and music pulses live on R!
-    s.execute(
-        "effects.setParam",
-        json!({"clip": ra.0, "effect": "panner", "param": "balance", "value": -100.0}),
-    )
-    .unwrap();
+    s.execute("effects.setParam", json!({"clip": ra.0, "effect": "panner", "param": "balance", "value": -100.0})).unwrap();
 
-    // Build eased ramp: 50% at media frame 0 -> 200% at media frame 60 -> 100% at media frame 120 (Bezier),
-    // then constant 100% from 120..150 (post-ramp check at flash frame 135).
     s.execute("effects.setParam", json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "time": 0, "value": 50.0, "keyframe": true})).unwrap();
-    // Place next keyframe at media frame 60: find its current timeline time first!
     let t_at_60 = s.active_sequence().unwrap().find_item(rv).unwrap().1.timeline_time_of(RATE.tick_of(60));
-    s.execute("effects.setParam", json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "time": t_at_60.0, "value": 200.0, "keyframe": true})).unwrap();
+    s.execute("effects.setParam", json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "time": t_at_60.0, "value": 200.0, "keyframe": true}))
+        .unwrap();
     let t_at_120 = s.active_sequence().unwrap().find_item(rv).unwrap().1.timeline_time_of(RATE.tick_of(120));
-    s.execute("effects.setParam", json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "time": t_at_120.0, "value": 100.0, "keyframe": true})).unwrap();
+    s.execute("effects.setParam", json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "time": t_at_120.0, "value": 100.0, "keyframe": true}))
+        .unwrap();
     for m_kf in [0i64, 60, 120] {
         s.execute(
             "effects.setInterpolation",
@@ -444,28 +378,26 @@ fn remap_picture_sound_and_reopen() {
 
     let expected_total_frames = independent_eased_timeline_for_media(SOURCE_FRAMES as f64);
     let ramp_end_frames = independent_eased_timeline_for_media(120.0);
-    {
-        let q = s.active_sequence().unwrap();
-        q.check().unwrap();
-        let v = q.find_item(rv).unwrap().1;
-        let a = q.find_item(ra).unwrap().1;
-        let m = q.find_item(music_clip).unwrap().1;
-        let got_frames = v.duration.0 as f64 / RATE.frame_duration().0 as f64;
-        assert!((got_frames - expected_total_frames).abs() < 0.05, "ramp duration {got_frames} != {expected_total_frames}");
-        assert_eq!(a.duration, v.duration, "linked camera audio matches video duration");
-        assert_eq!(m.duration, RATE.tick_of(SOURCE_FRAMES), "independent music duration unchanged");
-        assert!(!m.has_time_remap(), "independent music has no time remap");
-    }
+    let q = s.active_sequence().unwrap();
+    q.check().unwrap();
+    let v = q.find_item(rv).unwrap().1;
+    let a = q.find_item(ra).unwrap().1;
+    let m = q.find_item(music_clip).unwrap().1;
+    let got_frames = v.duration.0 as f64 / RATE.frame_duration().0 as f64;
+    assert!((got_frames - expected_total_frames).abs() < 0.05, "ramp duration {got_frames} != {expected_total_frames}");
+    assert_eq!(a.duration, v.duration, "linked camera audio matches video duration");
+    assert_eq!(m.duration, RATE.tick_of(SOURCE_FRAMES), "independent music duration unchanged");
+    assert!(!m.has_time_remap(), "independent music has no time remap");
+    (ramp_seq_id, rv, ra, expected_total_frames, ramp_end_frames)
+}
 
-    // Export the ramped sequence to a real `.mov` (ProRes 422 HQ + uncompressed PCM).
+fn check_preview_and_decoded_export(s: &mut Session, dir: &Path, ramp_seq_id: ItemId, expected_total_frames: f64, ramp_end_frames: f64) -> [i64; 5] {
     let out_mov = dir.join("ramped-export.mov");
-    let exp_res = s
-        .execute("file.exportMedia", json!({"sequence": ramp_seq_id.0, "path": out_mov.to_string_lossy(), "format": "prores", "wait": true}))
-        .unwrap();
+    let exp_res =
+        s.execute("file.exportMedia", json!({"sequence": ramp_seq_id.0, "path": out_mov.to_string_lossy(), "format": "prores", "wait": true})).unwrap();
     assert!(exp_res["result"].is_object(), "export failed: {exp_res}");
     let decoded_export = filmcraft_media::open_path(&out_mov, &filmcraft_codecs::openers()).expect("open exported mov");
 
-    // 3a. Verify 5 positions on the eased ramp (including both ends) in BOTH preview & decoded export.
     let total_whole_frames = expected_total_frames.floor() as i64;
     let check_t_frames: [i64; 5] = [
         0,
@@ -476,25 +408,14 @@ fn remap_picture_sound_and_reopen() {
     ];
     for &tf in &check_t_frames {
         let expected_src = independent_eased_media_for_timeline(tf as f64);
-        let (_, _, prev_rgba) = crate::media_test_util::frame_rgba(&mut s, tf, 1.0);
+        let (_, _, prev_rgba) = crate::media_test_util::frame_rgba(s, tf, 1.0);
         let prev_n = decode_frame_number(&prev_rgba);
-        assert!(
-            (prev_n as f64 - expected_src).abs() <= 1.0,
-            "preview at timeline frame {tf}: got source frame {prev_n}, expected {expected_src:.2}"
-        );
-
-        let exp_vf = decoded_export.video_frame(FrameRequest::full(RATE.tick_of(tf))).expect("decode exported frame");
-        let exp_rgba = exp_vf.to_rgba8();
+        assert!((prev_n as f64 - expected_src).abs() <= 1.0, "preview at timeline frame {tf}: got source frame {prev_n}, expected {expected_src:.2}");
+        let exp_rgba = decoded_export.video_frame(FrameRequest::full(RATE.tick_of(tf))).expect("decode exported frame").to_rgba8();
         let exp_n = decode_frame_number(&exp_rgba);
-        assert!(
-            (exp_n as f64 - expected_src).abs() <= 1.0,
-            "decoded export at timeline frame {tf}: got source frame {exp_n}, expected {expected_src:.2}"
-        );
+        assert!((exp_n as f64 - expected_src).abs() <= 1.0, "decoded export at timeline frame {tf}: got source frame {exp_n}, expected {expected_src:.2}");
     }
 
-    // 3b. Mix full preview audio and read full exported audio; verify all 6 camera flash/pulse
-    //     pairs (5 across the ramp + 1 post-ramp) stay within 1 timeline frame, and independent
-    //     music pulses stay at their original timeline frames!
     let total_samples = ((total_whole_frames + 2) * (SR as i64 / 30)) as usize;
     let preview_audio = {
         let q = s.active_sequence().unwrap().clone();
@@ -502,13 +423,12 @@ fn remap_picture_sound_and_reopen() {
         filmcraft_render::audio::mix_sequence(&s.project, &q, 0, total_samples, &provider)
     };
     let export_audio = decoded_export.audio(0, total_samples, SR).expect("decode exported audio");
-    let spf = (SR / 30) as usize; // 1600 samples per 30 fps frame
+    let spf = (SR / 30) as usize;
 
-    // Find visual flash timeline frame for each of the 6 flash events in preview AND export.
     let mut prev_flash_frames = Vec::new();
     let mut exp_flash_frames = Vec::new();
     for tf in 0..total_whole_frames {
-        let (_, _, pr) = crate::media_test_util::frame_rgba(&mut s, tf, 1.0);
+        let (_, _, pr) = crate::media_test_util::frame_rgba(s, tf, 1.0);
         if is_flash_frame(&pr) {
             prev_flash_frames.push((tf, decode_frame_number(&pr)));
         }
@@ -520,43 +440,18 @@ fn remap_picture_sound_and_reopen() {
 
     for &src_flash in &FLASH_FRAMES {
         let expected_tl = independent_eased_timeline_for_media(src_flash as f64 + 0.5);
-        // Find matching visual flash frame in preview and export (closest to expected_tl).
-        let prev_vis = prev_flash_frames
-            .iter()
-            .filter(|&&(_, sn)| sn == src_flash)
-            .map(|&(tf, _)| tf as f64 + 0.5)
-            .next()
-            .unwrap_or(expected_tl);
-        let exp_vis = exp_flash_frames
-            .iter()
-            .filter(|&&(_, sn)| sn == src_flash)
-            .map(|&(tf, _)| tf as f64 + 0.5)
-            .next()
-            .unwrap_or(expected_tl);
-
+        let prev_vis = prev_flash_frames.iter().filter(|&&(_, sn)| sn == src_flash).map(|&(tf, _)| tf as f64 + 0.5).next().unwrap_or(expected_tl);
+        let exp_vis = exp_flash_frames.iter().filter(|&&(_, sn)| sn == src_flash).map(|&(tf, _)| tf as f64 + 0.5).next().unwrap_or(expected_tl);
         let search_center = (expected_tl * spf as f64).round() as usize;
-        let window = 4 * spf;
-        let lo = search_center.saturating_sub(window);
-        let hi = (search_center + window).min(total_samples);
-
+        let lo = search_center.saturating_sub(4 * spf);
+        let hi = (search_center + 4 * spf).min(total_samples);
         let (prev_peak_s, prev_amp) = peak_sample_in(&preview_audio.channels[0], lo, hi);
         let (exp_peak_s, exp_amp) = peak_sample_in(&export_audio.channels[0], lo, hi);
-        assert!(prev_amp > 0.25, "preview camera pulse missing for source flash {src_flash} (amp {prev_amp})");
-        assert!(exp_amp > 0.25, "export camera pulse missing for source flash {src_flash} (amp {exp_amp})");
-
-        let prev_audio_tl = prev_peak_s as f64 / spf as f64;
-        let exp_audio_tl = exp_peak_s as f64 / spf as f64;
-        assert!(
-            (prev_audio_tl - prev_vis).abs() <= 1.0,
-            "preview A/V sync drift at flash {src_flash}: visual={prev_vis:.2}f audio={prev_audio_tl:.2}f"
-        );
-        assert!(
-            (exp_audio_tl - exp_vis).abs() <= 1.0,
-            "export A/V sync drift at flash {src_flash}: visual={exp_vis:.2}f audio={exp_audio_tl:.2}f"
-        );
+        assert!(prev_amp > 0.25 && exp_amp > 0.25, "camera pulse missing for flash {src_flash}");
+        assert!((prev_peak_s as f64 / spf as f64 - prev_vis).abs() <= 1.0, "preview A/V sync drift at flash {src_flash}");
+        assert!((exp_peak_s as f64 / spf as f64 - exp_vis).abs() <= 1.0, "export A/V sync drift at flash {src_flash}");
     }
 
-    // Independent music on channel 1 (right) must stay at its exact original timeline frames [30, 90].
     for &mf in &MUSIC_FRAMES {
         let center = (mf as usize * spf) + spf / 2;
         let lo = center.saturating_sub(2 * spf);
@@ -567,11 +462,11 @@ fn remap_picture_sound_and_reopen() {
         assert!((p_peak as f64 - center as f64).abs() <= spf as f64 * 0.25, "preview music shifted at frame {mf}");
         assert!((e_peak as f64 - center as f64).abs() <= spf as f64 * 0.25, "export music shifted at frame {mf}");
     }
+    check_t_frames
+}
 
-    // -------------------------------------------------------------------------
-    // 4. Razor cut on the ramp preserves the exact same source frame on both sides,
-    //    and one undo restores the original keys and durations.
-    // -------------------------------------------------------------------------
+fn check_razor_reopen_and_optout(s: &mut Session, dir: &Path, ramp_seq_id: ItemId, rv: ClipId, ra: ClipId, ramp_end_frames: f64, mid_tf: i64) {
+    // 4. Razor cut on the ramp preserves source frame on both sides, and 1 undo restores it.
     let before_cut = s.project.clone();
     let cut_frame = (ramp_end_frames * 0.45).round() as i64;
     let cut_tick = RATE.tick_of(cut_frame);
@@ -582,21 +477,16 @@ fn remap_picture_sound_and_reopen() {
         let q = s.active_sequence().unwrap();
         q.check().unwrap();
         assert_eq!(q.video_tracks[0].items.len(), 2);
-        let left = &q.video_tracks[0].items[0];
-        let right = &q.video_tracks[0].items[1];
-        assert_eq!(left.source_out(), expected_cut_media);
-        assert_eq!(right.source_in, expected_cut_media);
-        assert_eq!(right.source_time_at(cut_tick), expected_cut_media);
+        assert_eq!(q.video_tracks[0].items[0].source_out(), expected_cut_media);
+        assert_eq!(q.video_tracks[0].items[1].source_in, expected_cut_media);
+        assert_eq!(q.video_tracks[0].items[1].source_time_at(cut_tick), expected_cut_media);
     }
-    let (_, _, cut_after_rgba) = crate::media_test_util::frame_rgba(&mut s, cut_frame, 1.0);
-    let expected_cut_frame = RATE.frame_at(expected_cut_media);
-    assert!((decode_frame_number(&cut_after_rgba) - expected_cut_frame).abs() <= 1, "frame right after cut matches ramp");
+    let (_, _, cut_after_rgba) = crate::media_test_util::frame_rgba(s, cut_frame, 1.0);
+    assert!((decode_frame_number(&cut_after_rgba) - RATE.frame_at(expected_cut_media)).abs() <= 1, "frame right after cut matches ramp");
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(*s.project, *before_cut, "one undo restores original ramp keys and durations");
 
-    // -------------------------------------------------------------------------
-    // 5. Save and reopen preserves keys, durations, picture, and linked audio sync.
-    // -------------------------------------------------------------------------
+    // 5. Save and reopen preserves keys, durations, and preview picture.
     let saved_path = dir.join("ramped.fcproj");
     s.execute("file.saveAs", json!({"path": saved_path.to_string_lossy()})).unwrap();
     let mut reopened = Session::default();
@@ -607,20 +497,13 @@ fn remap_picture_sound_and_reopen() {
         let open_q = reopened.active_sequence().unwrap();
         assert_eq!(open_q.video_tracks[0].items[0].duration, orig_q.video_tracks[0].items[0].duration);
         assert_eq!(open_q.audio_tracks[0].items[0].duration, orig_q.audio_tracks[0].items[0].duration);
-        assert_eq!(
-            open_q.video_tracks[0].items[0].effect("time_remap").unwrap().param("speed").unwrap().keyframes.len(),
-            3
-        );
+        assert_eq!(open_q.video_tracks[0].items[0].effect("time_remap").unwrap().param("speed").unwrap().keyframes.len(), 3);
     }
-    let mid_tf = check_t_frames[2];
     let (_, _, reopen_rgba) = crate::media_test_util::frame_rgba(&mut reopened, mid_tf, 1.0);
     let expected_mid = independent_eased_media_for_timeline(mid_tf as f64);
     assert!((decode_frame_number(&reopen_rgba) - expected_mid.round() as i64).abs() <= 1, "reopened preview matches ramp");
 
-    // -------------------------------------------------------------------------
-    // 6. Explicit audio opt-out (`linked: false` and `sequence.linkedSelection: false`)
-    //    leaves linked audio untouched when editing the picture's speed ramp.
-    // -------------------------------------------------------------------------
+    // 6. Explicit audio opt-out (`linked: false`) leaves linked audio untouched.
     let audio_dur_before = s.active_sequence().unwrap().find_item(ra).unwrap().1.duration;
     let audio_remap_before = s.active_sequence().unwrap().find_item(ra).unwrap().1.effect("time_remap").cloned();
     s.execute(
@@ -628,39 +511,29 @@ fn remap_picture_sound_and_reopen() {
         json!({"clip": rv.0, "effect": "time_remap", "param": "speed", "mediaTime": RATE.tick_of(60).0, "value": 150.0, "linked": false}),
     )
     .unwrap();
-    {
-        let q = s.active_sequence().unwrap();
-        assert_ne!(q.find_item(rv).unwrap().1.duration, audio_dur_before, "video duration changed");
-        assert_eq!(q.find_item(ra).unwrap().1.duration, audio_dur_before, "audio opted out via linked:false");
-        assert_eq!(q.find_item(ra).unwrap().1.effect("time_remap").cloned(), audio_remap_before);
-    }
+    let q = s.active_sequence().unwrap();
+    assert_ne!(q.find_item(rv).unwrap().1.duration, audio_dur_before, "video duration changed");
+    assert_eq!(q.find_item(ra).unwrap().1.duration, audio_dur_before, "audio opted out via linked:false");
+    assert_eq!(q.find_item(ra).unwrap().1.effect("time_remap").cloned(), audio_remap_before);
+}
 
-    // -------------------------------------------------------------------------
-    // 7. Old-project compatibility:
-    //    (a) Old project without time_remap keys opens unchanged.
-    //    (b) Old project copy with previously inert time_remap keys and original un-retimed
-    //        durations + neighbor clip opens with ZERO automatic retiming / ZERO moved cuts.
-    // -------------------------------------------------------------------------
+fn check_legacy_inert_keys(s: &Session, dir: &Path, seq_id: ItemId) {
     let legacy_path = dir.join("legacy-inert-keys.fcproj");
-    {
-        let mut legacy = (*s.project).clone();
-        let q = legacy.sequence_mut(seq_id).unwrap();
-        // Reset sequence 1 back to 2 clips: [0..120) and neighbor [120..135), then plant inert keys
-        // directly (simulating a project saved before Task 5 without retiming clip durations).
-        q.video_tracks[0].items.truncate(2);
-        q.video_tracks[0].items[0].start = Tick::ZERO;
-        q.video_tracks[0].items[0].duration = RATE.tick_of(120);
-        q.video_tracks[0].items[0].frame_hold = None;
-        q.video_tracks[0].items[1].start = RATE.tick_of(120);
-        q.video_tracks[0].items[1].duration = RATE.tick_of(15);
-        let p = q.video_tracks[0].items[0].effect_mut("time_remap").unwrap().param_mut("speed").unwrap();
-        p.keyframes.clear();
-        p.put_keyframe(Tick::ZERO, filmcraft_project::ParamValue::Float(50.0));
-        p.put_keyframe(RATE.tick_of(60), filmcraft_project::ParamValue::Float(200.0));
-        p.keyframes[0].interp = Interpolation::Linear;
-        let bytes = filmcraft_format::encode(&legacy, true);
-        std::fs::write(&legacy_path, bytes).unwrap();
-    }
+    let mut legacy = (*s.project).clone();
+    let q = legacy.sequence_mut(seq_id).unwrap();
+    q.video_tracks[0].items.truncate(2);
+    q.video_tracks[0].items[0].start = Tick::ZERO;
+    q.video_tracks[0].items[0].duration = RATE.tick_of(120);
+    q.video_tracks[0].items[0].frame_hold = None;
+    q.video_tracks[0].items[1].start = RATE.tick_of(120);
+    q.video_tracks[0].items[1].duration = RATE.tick_of(15);
+    let p = q.video_tracks[0].items[0].effect_mut("time_remap").unwrap().param_mut("speed").unwrap();
+    p.keyframes.clear();
+    p.put_keyframe(Tick::ZERO, filmcraft_project::ParamValue::Float(50.0));
+    p.put_keyframe(RATE.tick_of(60), filmcraft_project::ParamValue::Float(200.0));
+    p.keyframes[0].interp = Interpolation::Linear;
+    std::fs::write(&legacy_path, filmcraft_format::encode(&legacy, true)).unwrap();
+
     let mut legacy_session = Session::default();
     legacy_session.execute("file.open", json!({"path": legacy_path.to_string_lossy()})).unwrap();
     legacy_session.execute("sequence.open", json!({"item": seq_id.0})).unwrap();
@@ -672,7 +545,27 @@ fn remap_picture_sound_and_reopen() {
         assert_eq!(q.video_tracks[0].items[1].start, RATE.tick_of(120), "old project cut NOT moved on open");
         assert_eq!(q.video_tracks[0].items[1].duration, RATE.tick_of(15));
     }
-    // Rendering the legacy sequence must succeed cleanly without panicking.
     let _ = crate::media_test_util::frame_rgba(&mut legacy_session, 30, 1.0);
+}
+
+#[test]
+fn remap_picture_sound_and_reopen() {
+    let dir = crate::media_test_util::tmp_dir("time-remap-acceptance");
+    let cam_mov = dir.join("camera.mov");
+    let music_wav = dir.join("music.wav");
+    write_flash_mov(&cam_mov);
+    write_music_wav(&music_wav);
+
+    let mut s = Session::default();
+    let imp = s.execute("file.import", json!({"paths": [cam_mov.to_string_lossy(), music_wav.to_string_lossy()]})).unwrap();
+    let items = imp["items"].as_array().unwrap();
+    let cam_item = ItemId(items[0].as_u64().unwrap());
+    let music_item = ItemId(items[1].as_u64().unwrap());
+
+    let seq_id = check_constant_speed_and_hold(&mut s, cam_item);
+    let (ramp_seq_id, rv, ra, expected_total_frames, ramp_end_frames) = setup_eased_ramp_sequence(&mut s, cam_item, music_item);
+    let check_t_frames = check_preview_and_decoded_export(&mut s, &dir, ramp_seq_id, expected_total_frames, ramp_end_frames);
+    check_razor_reopen_and_optout(&mut s, &dir, ramp_seq_id, rv, ra, ramp_end_frames, check_t_frames[2]);
+    check_legacy_inert_keys(&s, &dir, seq_id);
     let _ = std::fs::remove_dir_all(&dir);
 }

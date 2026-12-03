@@ -145,10 +145,7 @@ pub(crate) fn interpolate_many(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_sequence("Keyframe Interpolation", |sequence, ctx, _| {
         let mut remap_clips: HashSet<ClipId> = HashSet::new();
         for key in &keys {
-            if sequence
-                .find_item(ClipId(key.clip))
-                .and_then(|(_, it)| it.effects.get(key.effect))
-                .is_some_and(|e| e.effect == "time_remap")
+            if sequence.find_item(ClipId(key.clip)).and_then(|(_, it)| it.effects.get(key.effect)).is_some_and(|e| e.effect == "time_remap")
                 && key.param == "speed"
             {
                 remap_clips.insert(ClipId(key.clip));

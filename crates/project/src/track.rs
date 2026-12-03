@@ -207,11 +207,7 @@ impl TrackItem {
     }
     /// Instantaneous playback speed factor (1.0 = 100%, always positive) at media time `m`.
     pub fn speed_at_media(&self, m: Tick) -> f64 {
-        if let Some(p) = self.time_remap_param() {
-            time_remap::speed_at_media_f64(p, self.speed, m.0 as f64)
-        } else {
-            self.speed.abs().max(1e-6)
-        }
+        if let Some(p) = self.time_remap_param() { time_remap::speed_at_media_f64(p, self.speed, m.0 as f64) } else { self.speed.abs().max(1e-6) }
     }
     /// Instantaneous playback speed factor (1.0 = 100%, always positive) at timeline time `t`.
     pub fn speed_at(&self, t: Tick) -> f64 {
@@ -265,11 +261,7 @@ impl TrackItem {
             return time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, rel);
         }
         let s = self.speed.abs();
-        if self.reverse {
-            self.source_in.0 as f64 + (self.duration.0 as f64 - rel) * s - 1.0
-        } else {
-            self.source_in.0 as f64 + rel * s
-        }
+        if self.reverse { self.source_in.0 as f64 + (self.duration.0 as f64 - rel) * s - 1.0 } else { self.source_in.0 as f64 + rel * s }
     }
     /// Timeline time at which the clip displays media time `m` (inverse of [`Self::moving_source_time_at`]).
     pub fn timeline_time_of(&self, m: Tick) -> Tick {
@@ -281,11 +273,7 @@ impl TrackItem {
             let dt = time_remap::timeline_delta_f64(p, self.speed, self.source_in.0 as f64, m.0 as f64);
             return Tick(self.start.0.saturating_add(time_remap::f64_to_tick(dt).0));
         }
-        let rel = if self.reverse {
-            self.source_out().0.saturating_sub(1).saturating_sub(m.0)
-        } else {
-            m.0.saturating_sub(self.source_in.0)
-        };
+        let rel = if self.reverse { self.source_out().0.saturating_sub(1).saturating_sub(m.0) } else { m.0.saturating_sub(self.source_in.0) };
         let speed = self.speed.abs().max(1e-6);
         let dt = rel as f64 / speed;
         Tick(self.start.0.saturating_add(time_remap::f64_to_tick(dt).0))

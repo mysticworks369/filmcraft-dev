@@ -185,11 +185,8 @@ fn with_handles(item: &TrackItem, t0: Tick, t1: Tick) -> TrackItem {
     // forward media time is source_in + (t - start)·speed; reversed it counts down from the out
     // point, so the extra head (forward) or tail (reverse) moves source_in back
     if item.has_time_remap() {
-        ext.source_in = if item.reverse {
-            Tick(item.moving_source_time_at(item.end() + tail).0.saturating_add(1))
-        } else {
-            item.moving_source_time_at(item.start - head)
-        };
+        ext.source_in =
+            if item.reverse { Tick(item.moving_source_time_at(item.end() + tail).0.saturating_add(1)) } else { item.moving_source_time_at(item.start - head) };
     } else {
         let shift = if item.reverse { tail } else { head };
         // the speed the clip's audio is read at, so the handles line up with it above the speed cap

@@ -110,11 +110,7 @@ pub fn split_track_at(track: &mut Track, t: Tick, ctx: &mut EditCtx, links: &mut
 /// Split the clip and its link group. The caller places any transitions on the resulting edges.
 fn split_track_item(track: &mut Track, t: Tick, ctx: &mut EditCtx, links: &mut HashMap<u64, u64>) -> Option<(ClipId, ClipId)> {
     let idx = track.items.iter().position(|i| i.start < t && t < i.end())?;
-    let cut_media = if track.items[idx].frame_hold.is_none() {
-        Some(track.items[idx].moving_source_time_at(t))
-    } else {
-        None
-    };
+    let cut_media = if track.items[idx].frame_hold.is_none() { Some(track.items[idx].moving_source_time_at(t)) } else { None };
     let left = &mut track.items[idx];
     let mut right = left.clone();
     let cut = t - left.start;
@@ -757,11 +753,7 @@ fn tail_timeline_limit(it: &TrackItem, media_end: Tick) -> Tick {
     if media_end <= out {
         return Tick::ZERO;
     }
-    if it.has_time_remap() {
-        it.duration_for_source_span(out, media_end)
-    } else {
-        Tick(((media_end - out).0 as f64 / it.speed.abs().max(1e-9)).floor() as i64)
-    }
+    if it.has_time_remap() { it.duration_for_source_span(out, media_end) } else { Tick(((media_end - out).0 as f64 / it.speed.abs().max(1e-9)).floor() as i64) }
 }
 
 /// Compute the clamped delta a trim may apply (for UI feedback while dragging).
