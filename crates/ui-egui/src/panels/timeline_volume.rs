@@ -28,9 +28,12 @@ const SPEED_LINE_COL: Color32 = Color32::from_rgb(0xf0, 0xc0, 0x50);
 const SPEED_KEY_COL: Color32 = Color32::from_rgb(0xff, 0xd8, 0x70);
 const SPEED_TOP_PCT: f64 = 400.0;
 
-/// Where the line goes in a clip drawn at `body`: under the name, down to the bottom edge.
+/// Where the line goes in a clip drawn at `body`: under the name strip when there is room, or
+/// across the compact clip body at minimized track heights so Volume / Speed / Opacity keyframes
+/// stay visible and draggable.
 fn band(body: Rect) -> Rect {
-    Rect::from_min_max(pos2(body.min.x, body.min.y + 17.0), pos2(body.max.x, body.max.y - 3.0))
+    let top = if body.height() >= 28.0 { body.min.y + 17.0 } else { body.min.y + 3.0 };
+    Rect::from_min_max(pos2(body.min.x, top), pos2(body.max.x, body.max.y - 3.0))
 }
 
 fn level(it: &TrackItem) -> Option<&Param> {

@@ -194,3 +194,57 @@ fn volume_keyframes_on_the_timeline() {
     d.click(&format!("{id}.kf.0.delete"));
     assert_eq!(d.level(pair.audio).1, keys[1..]);
 }
+
+/// Task 12: Adding two Effect Controls ▸ Volume ▸ Level keyframes with distinct dB values produces
+/// two visible handles and a sloped line on the audio clip at both normal and small (minimized)
+/// track heights; dragging one updates its time and level in both views, and one undo restores both.
+#[test]
+fn effect_controls_volume_visible_on_clip() {
+    let (mut d, pair) = Driver::demo(&["EffectControls"]);
+    d.exec("timeline.select", json!({"clips": [pair.video]}));
+    for fx in ["motion", "opacity", "time_remap"] {
+        d.click(&format!("effectControls.effect.{fx}.twirl"));
+    }
+    let start = d.item(pair.audio).start;
+    let rate = d.harness.state().session.sequence_rate();
+    // Key 0 at start + 12 frames via Effect Controls stopwatch, then set to -12 dB.
+    d.exec("playhead.set", json!({"time": (start + rate.tick_of(12)).0}));
+    d.frames(2);
+    d.click("effectControls.volume.level.stopwatch");
+    d.exec("effects.setParam", json!({"clip": pair.audio, "effect": "volume", "param": "level", "value": -12.0}));
+    // Key 1 at start + 36 frames at +3 dB.
+    d.exec("playhead.set", json!({"time": (start + rate.tick_of(36)).0}));
+    d.exec("effects.addKeyframe", json!({"clip": pair.audio, "effect": "volume", "param": "level", "value": 3.0}));
+    d.frames(3);
+
+    let (_, keys0) = d.level(pair.audio);
+    assert_eq!(keys0.len(), 2, "two volume keys created: {keys0:?}");
+    let k0_id = format!("timeline.clip.{}.volume.kf.0", pair.audio);
+    let k1_id = format!("timeline.clip.{}.volume.kf.1", pair.audio);
+
+    // Normal track height (56 px) AND compact / minimized track heights (26 px and 22 px):
+    // both handles stay visible and sloped (higher dB = smaller y).
+    for h in [56.0_f64, 26.0, 22.0] {
+        d.ok("ui.set", json!({"timeline": {"audioTrackHeight": h}}));
+        d.frames(3);
+        let r0 = d.rect(&k0_id);
+        let r1 = d.rect(&k1_id);
+        assert!(r1[0] > r0[0], "at track height {h}: key 1 sits right of key 0 ({r0:?} vs {r1:?})");
+        assert!(centre(r1).1 < centre(r0).1 - 1.5, "at track height {h}: line slopes upward from -12 dB to +3 dB ({r0:?} vs {r1:?})");
+    }
+
+    // Back to normal height: drag key 1 in time and level; both views update and one undo restores.
+    d.ok("ui.set", json!({"timeline": {"audioTrackHeight": 64.0}}));
+    d.frames(3);
+    let k1 = d.rect(&k1_id);
+    d.drag(centre(k1), (36.0, 14.0));
+    let (_, moved) = d.level(pair.audio);
+    assert_eq!(moved[0], keys0[0]);
+    assert!(moved[1].0 > keys0[1].0 && moved[1].1 < keys0[1].1 - 0.5, "time & level changed: {keys0:?} -> {moved:?}");
+    // Effect Controls reflects the moved keyframe's new media time.
+    assert!(d.find(&format!("effectControls.volume.level.keyframe.{}", moved[1].0)).is_some(), "Effect Controls shows moved keyframe at {}", moved[1].0);
+    d.exec("edit.undo", json!({}));
+    d.frames(2);
+    assert_eq!(d.level(pair.audio).1, keys0, "single undo restores both time and level");
+    assert!(d.find(&format!("effectControls.volume.level.keyframe.{}", keys0[1].0)).is_some());
+}
