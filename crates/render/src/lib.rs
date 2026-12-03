@@ -51,7 +51,6 @@ pub use image::Image;
 pub trait SourceProvider: Sync {
     fn source(&self, item: ItemId) -> Option<SharedSource>;
 
-    #[cfg(feature = "layer-probe")]
     fn fetch_layers(&self, _requests: &[plan::LayerRequest]) -> Option<Vec<plan::LayerPicture>> {
         None
     }

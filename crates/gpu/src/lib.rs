@@ -919,7 +919,7 @@ impl GpuCompositor {
             layer_bgl,
             layer_fast_bgl,
             lin_sampler,
-            use_hw_sampler: std::env::var("FILMCRAFT_HW_SAMPLER").as_deref() == Ok("1"),
+            use_hw_sampler: std::env::var("FILMCRAFT_HW_SAMPLER").as_deref() != Ok("0"),
             blend_bgl,
             final_bgl,
             export_pipeline,

@@ -133,7 +133,6 @@ fn straight_srgb(a: u8, v: u8) -> u8 {
 }
 
 struct Job {
-    #[cfg(feature = "layer-probe")]
     interactive: bool,
     key: FrameKey,
     queued: Instant,
@@ -411,16 +410,16 @@ impl filmcraft_media::MediaSource for TimedSource {
 /// The job's source provider: the pool, with source fetches timed (the time feeds
 /// [`FrameServer::render_cost`] and, while profiling, [`JobRecord`]).
 struct JobProvider {
-    #[cfg(feature = "layer-probe")]
+    #[cfg(not(target_arch = "wasm32"))]
     interactive: bool,
     inner: filmcraft_engine::media_pool::PoolProvider,
 }
 
-#[cfg(feature = "layer-probe")]
+#[cfg(not(target_arch = "wasm32"))]
 mod layer_probe;
 
 impl filmcraft_render::SourceProvider for JobProvider {
-    #[cfg(feature = "layer-probe")]
+    #[cfg(not(target_arch = "wasm32"))]
     fn fetch_layers(&self, requests: &[filmcraft_render::plan::LayerRequest]) -> Option<Vec<filmcraft_render::plan::LayerPicture>> {
         layer_probe::fetch(requests, self.interactive)
     }
@@ -557,7 +556,6 @@ pub struct FrameServer {
 }
 
 struct FrameRequest<'a> {
-    #[cfg(feature = "layer-probe")]
     interactive: bool,
     key: FrameKey,
     time: Tick,
@@ -579,7 +577,8 @@ pub fn prefetch_depth(speed: f64) -> i64 {
 /// Playback starts its clock once this many frames from the playhead are ready, or after
 /// [`PREROLL_TIMEOUT_S`]: otherwise the first frames after Play are due before any decoder had a
 /// chance to produce them (a seek decodes from the previous keyframe).
-pub const PREROLL_FRAMES: i64 = 6;
+pub const PREROLL_FRAMES: i64 = 2;
+const MAX_PREROLL_FRAMES: i64 = 6;
 
 /// Seconds before a scrubbed-to frame whose frames a seek still decodes in full (see
 /// [`FrameServer::request`]); earlier non-reference pictures are skipped on the way.
@@ -713,16 +712,22 @@ pub fn keeps_playback_job(off: i64, dir: i64, span: i64, behind: i64) -> bool {
 }
 
 fn preroll_frames() -> i64 {
-    #[cfg(feature = "reverse-trace")]
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(n) = std::env::var("FILMCRAFT_PREROLL_FRAMES").ok().and_then(|v| v.parse::<i64>().ok()) {
-        return n.clamp(1, PREROLL_FRAMES);
+        return n.clamp(1, MAX_PREROLL_FRAMES);
     }
     PREROLL_FRAMES
 }
 
-#[cfg(feature = "layer-probe")]
 fn preroll_parallel() -> bool {
-    std::env::var("FILMCRAFT_PREROLL_PARALLEL").as_deref() == Ok("1")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("FILMCRAFT_PREROLL_PARALLEL").as_deref() != Ok("0")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
 }
 
 impl FrameServer {
@@ -906,18 +911,7 @@ impl FrameServer {
             self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).playback = None;
         }
         let late = (prio == 0).then(|| Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest {
-            #[cfg(feature = "layer-probe")]
-            interactive: prio == 0,
-            key,
-            time,
-            scale,
-            project,
-            priority: prio,
-            prefetch: false,
-            catch_up: late,
-            view: 0,
-        });
+        self.request_job(FrameRequest { interactive: prio == 0, key, time, scale, project, priority: prio, prefetch: false, catch_up: late, view: 0 });
     }
 
     /// [`FrameServer::request`] at `prio` 0 for one of several pictures of the same target and
@@ -930,33 +924,11 @@ impl FrameServer {
         self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).playback = None;
         let view = view.min(SHARED_VIEW - 1);
         let catch_up = Some(Tick::from_seconds_f64(SCRUB_KEEP_S));
-        self.request_job(FrameRequest {
-            #[cfg(feature = "layer-probe")]
-            interactive: true,
-            key,
-            time,
-            scale,
-            project,
-            priority: 0,
-            prefetch: false,
-            catch_up,
-            view,
-        });
+        self.request_job(FrameRequest { interactive: true, key, time, scale, project, priority: 0, prefetch: false, catch_up, view });
     }
 
     fn request_job(&self, request: FrameRequest<'_>) {
-        let FrameRequest {
-            key,
-            time,
-            scale,
-            project,
-            priority: prio,
-            prefetch,
-            catch_up,
-            view,
-            #[cfg(feature = "layer-probe")]
-            interactive,
-        } = request;
+        let FrameRequest { key, time, scale, project, priority: prio, prefetch, catch_up, view, interactive } = request;
         let hit = || self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).request_hits += 1;
         #[cfg(feature = "reverse-trace")]
         let smart_evict = std::env::var("FILMCRAFT_PLANCACHE_SMART").as_deref() != Ok("0");
@@ -1037,7 +1009,6 @@ impl FrameServer {
         #[cfg(feature = "reverse-trace")]
         self.shared.record_deadline(key, DeadlineEventKind::Enqueued { prio, prefetch });
         q.push_back(Job {
-            #[cfg(feature = "layer-probe")]
             interactive,
             key,
             queued: Instant::now(),
@@ -1090,7 +1061,6 @@ impl FrameServer {
         if lead <= 1 {
             // the frame due now; once the clock runs, the frames before it are late
             self.request_job(FrameRequest {
-                #[cfg(feature = "layer-probe")]
                 interactive: preroll && preroll_parallel(),
                 key,
                 time: rate.tick_of(key.frame),
@@ -1130,7 +1100,6 @@ impl FrameServer {
                 // forward play: frames before the playhead are late (reverse play skips nothing)
                 let late = (!preroll && dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
                 self.request_job(FrameRequest {
-                    #[cfg(feature = "layer-probe")]
                     interactive: preroll && preroll_parallel(),
                     key: FrameKey { frame: f, ..key },
                     time: rate.tick_of(f),
@@ -1626,7 +1595,7 @@ fn preview_frame(job: &Job, seq: ItemId, pool: &MediaPool, previews: &PreviewSto
 
 fn provider(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>) -> JobProvider {
     JobProvider {
-        #[cfg(feature = "layer-probe")]
+        #[cfg(not(target_arch = "wasm32"))]
         interactive: job.interactive,
         inner: pool.provider(job.project.clone(), services.clone()),
     }
@@ -2048,7 +2017,6 @@ mod tests {
         let s = filmcraft_engine::Session::default();
         let server = FrameServer::new(s.media.clone(), s.services.clone(), s.previews.clone(), 1);
         let job = Job {
-            #[cfg(feature = "layer-probe")]
             interactive: false,
             key: FrameKey { target: Target::Item(ItemId(999)), frame: 0, size: 32, revision: 0, draft: false },
             queued: web_time::Instant::now(),

@@ -282,10 +282,7 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
     }
     let mut layers = PlanStack::default();
     let scene = Scene { project, seq, t, opts, caps, sources, nest: 0 };
-    #[cfg(feature = "layer-probe")]
     let fetched = fetch_simple_layers(scene, &mut layers);
-    #[cfg(not(feature = "layer-probe"))]
-    let fetched = false;
     if !fetched {
         push_tracks(scene, &mut layers);
     }
@@ -528,29 +525,26 @@ fn layer_request(sc: Scene, item: &TrackItem, src: &filmcraft_media::SharedSourc
     Some((size, motion, FrameRequest { time, scale }))
 }
 
-#[cfg(feature = "layer-probe")]
 pub type LayerPicture = Picture;
 
-#[cfg(feature = "layer-probe")]
 pub struct LayerRequest {
     pub item: ItemId,
     pub source: filmcraft_media::SharedSource,
     pub request: FrameRequest,
 }
 
-#[cfg(feature = "layer-probe")]
 fn fetch_simple_layers(sc: Scene, out: &mut PlanStack) -> bool {
-    if !(2..=3).contains(&sc.seq.video_tracks.len()) {
-        return false;
-    }
     let mut items = Vec::new();
     let mut requests = Vec::new();
     for track in &sc.seq.video_tracks {
-        let Some(item) = track.item_at(sc.t) else { return false };
-        if !track.enabled
-            || !item.enabled
-            || track.transitions.iter().any(|tr| tr.range().contains(sc.t))
-            || items.iter().any(|old: &&TrackItem| old.item == item.item)
+        if !track.enabled {
+            continue;
+        }
+        if track.transitions.iter().any(|tr| tr.range().contains(sc.t)) {
+            return false;
+        }
+        let Some(item) = track.item_at(sc.t).filter(|i| i.enabled) else { continue };
+        if items.iter().any(|old: &&TrackItem| old.item == item.item)
             || sc.project.item(item.item).and_then(|i| i.as_media()).is_none()
             || gpu_chain(sc.project, item, sc.opts).is_none()
         {
@@ -560,6 +554,9 @@ fn fetch_simple_layers(sc: Scene, out: &mut PlanStack) -> bool {
         let Some((_, _, request)) = layer_request(sc, item, &source) else { return false };
         requests.push(LayerRequest { item: item.item, source, request });
         items.push(item);
+    }
+    if !(2..=4).contains(&items.len()) {
+        return false;
     }
     let Some(pictures) = sc.sources.fetch_layers(&requests) else { return false };
     for (item, picture) in items.into_iter().zip(pictures) {

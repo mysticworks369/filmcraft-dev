@@ -1,9 +1,14 @@
-//! Compare serial and concurrent requests for independent GPU preview layers.
-use super::{Duration, Instant, ItemId, PROFILING, SOURCE_TIME, thread_cpu_time};
+//! Concurrent vs. serial layer fetching for independent GPU preview layers (desktop only).
+#[cfg(feature = "layer-probe")]
+use super::ItemId;
+use super::{Duration, Instant, PROFILING, SOURCE_TIME, thread_cpu_time};
 use filmcraft_render::plan::{LayerPicture, LayerRequest};
+#[cfg(feature = "layer-probe")]
 use std::cell::Cell;
 
+#[cfg(feature = "layer-probe")]
 type Spans = [Option<(ItemId, Duration, Duration)>; 3];
+#[cfg(feature = "layer-probe")]
 thread_local! {
     pub(super) static BATCH_START: Cell<Option<Instant>> = const { Cell::new(None) };
     pub(super) static SPANS: Cell<Spans> = const { Cell::new([None; 3]) };
@@ -14,7 +19,7 @@ pub(super) fn fetch(requests: &[LayerRequest], interactive: bool) -> Option<Vec<
         Ok("serial") => false,
         Ok("parallel") => true,
         Ok("interactive") => interactive,
-        _ => return None,
+        _ => interactive,
     };
     let before = SOURCE_TIME.get();
     let profiling = PROFILING.get();
@@ -46,18 +51,27 @@ pub(super) fn fetch(requests: &[LayerRequest], interactive: bool) -> Option<Vec<
     // inflate the source-time estimate used by the playback scheduler.
     let elapsed = origin.elapsed();
     let mut cpu = Duration::ZERO;
+    #[cfg(feature = "layer-probe")]
     let mut spans = [None; 3];
     let mut frames = Vec::new();
     for (i, (frame, span, used, pending)) in results.into_iter().enumerate() {
         frames.push(frame);
-        spans[i] = Some(span);
+        #[cfg(feature = "layer-probe")]
+        if i < spans.len() {
+            spans[i] = Some(span);
+        }
+        #[cfg(not(feature = "layer-probe"))]
+        let _ = (i, span);
         cpu += used;
         if pending {
             filmcraft_media::pending::mark();
         }
     }
     SOURCE_TIME.set((before.0 + elapsed, before.1 + cpu));
-    SPANS.set(spans);
-    BATCH_START.set(Some(origin));
+    #[cfg(feature = "layer-probe")]
+    {
+        SPANS.set(spans);
+        BATCH_START.set(Some(origin));
+    }
     Some(frames)
 }

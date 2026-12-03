@@ -24,6 +24,10 @@ impl FilmcraftApp {
             Ok(compositor) if !broken.load(std::sync::atomic::Ordering::Relaxed) => {
                 let max_texture = rs.device.limits().max_texture_dimension_2d;
                 self.frames.set_raw_16bit(compositor.uploads_raw_16bit());
+                #[cfg(not(target_arch = "wasm32"))]
+                if std::env::var("FILMCRAFT_GPU_PREUPLOAD").as_deref() != Ok("0") {
+                    self.frames.set_gpu_uploader(Some(compositor.uploader()));
+                }
                 self.gpu = Some(GpuState { render_state: rs, compositor, texture: None, last_key: None, size: (0, 0), last_ms: 0.0, broken, max_texture });
             }
             _ => log::error!("GPU compositor failed to initialise; compositing on the CPU"),
@@ -34,6 +38,8 @@ impl FilmcraftApp {
     fn disable_gpu(&mut self, why: &str) {
         log::error!("GPU compositor disabled: {why}");
         self.frames.set_raw_16bit(false);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.frames.set_gpu_uploader(None);
         if let Some(g) = self.gpu.take()
             && let Some(id) = g.texture
         {
