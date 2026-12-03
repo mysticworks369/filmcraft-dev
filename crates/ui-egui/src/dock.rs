@@ -27,6 +27,7 @@ pub enum PanelKind {
     Metadata,
     Program,
     Timeline,
+    Timeline2,
     Tools,
     AudioMeters,
     AudioTrackMixer,
@@ -46,7 +47,7 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 29] = [
+    pub const ALL: [PanelKind; 30] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -60,6 +61,7 @@ impl PanelKind {
         PanelKind::Metadata,
         PanelKind::Program,
         PanelKind::Timeline,
+        PanelKind::Timeline2,
         PanelKind::Tools,
         PanelKind::AudioMeters,
         PanelKind::AudioTrackMixer,
@@ -96,6 +98,7 @@ impl PanelKind {
             PanelKind::Metadata => "Metadata",
             PanelKind::Program => "Program",
             PanelKind::Timeline => "Timeline",
+            PanelKind::Timeline2 => "Second Timeline",
             PanelKind::Tools => "Tools",
             PanelKind::AudioMeters => "Audio Meters",
             PanelKind::AudioTrackMixer => "Audio Track Mixer",
@@ -113,6 +116,9 @@ impl PanelKind {
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
         }
+    }
+    pub fn is_timeline(self) -> bool {
+        matches!(self, PanelKind::Timeline | PanelKind::Timeline2)
     }
     pub fn id(self) -> String {
         format!("{self:?}")
@@ -729,6 +735,9 @@ pub trait LayoutExt {
     /// Put the Timeline panel back where the workspaces keep it (left of the audio meters) after
     /// it was closed, so opening a sequence always has somewhere to show it.
     fn restore_timeline(&mut self);
+    /// Dock [`PanelKind::Timeline2`] stacked below [`PanelKind::Timeline`] so both sequences are
+    /// visible at once (#4682).
+    fn open_stacked_timeline(&mut self);
     /// Add a panel as a tab next to `near` (else Project, Program or the first docked panel).
     fn open_near(&mut self, panel: PanelKind, near: PanelKind);
 }
@@ -764,6 +773,26 @@ impl LayoutExt for Layout {
         }
         if !self.root.as_mut().is_some_and(beside_meters) {
             self.open_near(PanelKind::Timeline, PanelKind::Project);
+        }
+    }
+
+    fn open_stacked_timeline(&mut self) {
+        if self.contains(&PanelKind::Timeline2) {
+            return;
+        }
+        fn split_under(n: &mut Node<PanelKind>) -> bool {
+            match n {
+                Node::Tabs { panels, .. } if panels.contains(&PanelKind::Timeline) => {
+                    let top = std::mem::replace(n, tabs(&[PanelKind::Timeline2], 0));
+                    *n = vsplit(SplitSize::Ratio(0.5), top, tabs(&[PanelKind::Timeline2], 0));
+                    true
+                }
+                Node::Split { first, second, .. } => split_under(first) || split_under(second),
+                _ => false,
+            }
+        }
+        if !self.root.as_mut().is_some_and(split_under) {
+            self.open_near(PanelKind::Timeline2, PanelKind::Timeline);
         }
     }
 
@@ -906,6 +935,18 @@ pub fn sequence_tabs_width(ui: &egui::Ui, seqs: &SeqTabs) -> f32 {
 /// one, drag to reorder, middle-click to close, the wheel to step through them, and a » list
 /// when they don't fit.
 pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens, reg: &mut crate::automation::Registry) -> Vec<SeqAction> {
+    sequence_tabs_prefixed(ui, strip, seqs, t, reg, "timeline")
+}
+
+/// [`sequence_tabs`] with a configurable automation/id prefix (`"timeline"` or `"timeline2"`).
+pub fn sequence_tabs_prefixed(
+    ui: &mut egui::Ui,
+    strip: Rect,
+    seqs: &SeqTabs,
+    t: &Tokens,
+    reg: &mut crate::automation::Registry,
+    prefix: &str,
+) -> Vec<SeqAction> {
     let mut actions = Vec::new();
     let painter = ui.painter_at(strip);
     let active_at = seqs.open.iter().position(|(id, _)| seqs.active == Some(*id)).unwrap_or(0);
@@ -924,13 +965,13 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
     while last + 1 < seqs.open.len() && span(first, last + 1) <= room {
         last += 1;
     }
-    let list_id = egui::Id::unique("timeline-tab-list");
+    let list_id = egui::Id::unique((prefix, "timeline-tab-list"));
     let more = (!all_fit).then(|| Rect::from_min_size(pos2(strip.max.x - 22.0, strip.center().y - 10.0), vec2(18.0, 20.0)));
     let mut list_opened = false;
     if let Some(r) = more {
-        let resp = ui.interact(r, egui::Id::unique("timeline-tab-overflow"), Sense::click());
+        let resp = ui.interact(r, egui::Id::unique((prefix, "timeline-tab-overflow")), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), "more tabs"));
-        reg.add_response("timeline.tabs.more", &resp, "more tabs");
+        reg.add_response(&format!("{prefix}.tabs.more"), &resp, "more tabs");
         let c = if resp.hovered() { t.tab_text_active } else { t.tab_text };
         icons::paint(&painter, r.shrink(4.0).translate(vec2(-2.0, 0.0)), Icon::ChevronRight, c);
         icons::paint(&painter, r.shrink(4.0).translate(vec2(2.0, 0.0)), Icon::ChevronRight, c);
@@ -943,7 +984,7 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
     }
     // The wheel over the strip steps through the tabs: down = next, up = previous, one tab per
     // notch (trackpad scrolling adds up to a notch first), stopping at the ends.
-    let wheel_id = egui::Id::unique("timeline-tab-wheel");
+    let wheel_id = egui::Id::unique((prefix, "timeline-tab-wheel"));
     if ui.rect_contains_pointer(strip) && !seqs.open.is_empty() {
         const NOTCH: f32 = 40.0;
         let total = ui.ctx().data(|d| d.get_temp::<f32>(wheel_id)).unwrap_or(0.0) + crate::panels::timeline::wheel_input(ui.ctx()).delta.y;
@@ -964,12 +1005,12 @@ pub fn sequence_tabs(ui: &mut egui::Ui, strip: Rect, seqs: &SeqTabs, t: &Tokens,
         let w = widths.get(i).copied().unwrap_or(0.0);
         let tab_rect = Rect::from_min_size(pos2(x, strip.min.y), vec2(w, strip.height()));
         // a sequence tab keeps its identity when the tabs are reordered under the pointer
-        let resp = ui.interact(tab_rect, egui::Id::unique(("tab-seq", *id)), Sense::click_and_drag());
-        reg.add_response(&format!("timeline.tab.{id}"), &resp, name);
+        let resp = ui.interact(tab_rect, egui::Id::unique((prefix, "tab-seq", *id)), Sense::click_and_drag());
+        reg.add_response(&format!("{prefix}.tab.{id}"), &resp, name);
         let mut closed = false;
-        if let Some(close) = tab.show(ui, &painter, &resp, egui::Id::unique(("tab-close", *id)), t) {
+        if let Some(close) = tab.show(ui, &painter, &resp, egui::Id::unique((prefix, "tab-close", *id)), t) {
             close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, close.enabled(), tl!("close sequence")));
-            reg.add_response(&format!("timeline.tab.{id}.close"), &close, tl!("close sequence"));
+            reg.add_response(&format!("{prefix}.tab.{id}.close"), &close, tl!("close sequence"));
             if close.clicked() {
                 actions.push(SeqAction::Close(*id));
                 closed = true;
