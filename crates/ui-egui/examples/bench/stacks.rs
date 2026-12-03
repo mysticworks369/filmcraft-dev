@@ -390,12 +390,16 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 let play = bench.play(&s, seq, &mut display, 0.5, rate.tick_of(frame), scenario);
                 #[cfg(feature = "reverse-trace")]
                 let play_trace = handoff.map(|_| {
+                    let anchor = play.play_anchor;
+                    let stamp = |t: Instant| anchor.map(|a| if t >= a { playback::ms(t - a) } else { -playback::ms(a - t) });
                     filmcraft_codecs::gop::reverse_trace::finish()
                         .into_iter()
                         .map(|r| {
                             json!({
                                 "cache":r.cache, "target_pts":r.target_pts, "restart_pts":r.restart_pts,
-                                "hit":r.cached_pts.contains(&r.target_pts), "fed":r.fed_pts.len()
+                                "hit":r.cached_pts.contains(&r.target_pts), "fed":r.fed_pts.len(),
+                                "started_ms": r.started.and_then(stamp),
+                                "finished_ms": r.finished.and_then(stamp),
                             })
                         })
                         .collect::<Vec<_>>()
@@ -411,7 +415,8 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                     "pixel_hash":phase.release_hashes[0], "anchor_hash":phase.seek_pixel_hashes[0],
                     "drag_shown":phase.distinct_per_drag[0], "preroll_ready_at_release":ready, "following_monitor_frames_ready":following_ready,
                     "preroll_ms":play.preroll_ms, "first_motion_ms":play.first_motion_ms.expect("resume showed motion"),
-                    "exact_slots":play.exact_slots, "serial_playback_batches":play.playback_batches, "hw_frames":after.frames-before.frames
+                    "exact_slots":play.exact_slots, "serial_playback_batches":play.playback_batches, "hw_frames":after.frames-before.frames,
+                    "load": play.load,
                 }));
                 #[cfg(feature = "reverse-trace")]
                 if let Some(row) = results.last_mut() {
@@ -423,6 +428,9 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                             row["playback_source_trace"] = json!(trace);
                             row["playback_start_order"] = json!(play.started_frames);
                             row["playback_peak_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
+                        }
+                        if let Some(dt) = play.deadline_trace {
+                            row["deadline_trace"] = dt;
                         }
                         row["boundary"] = json!(boundary);
                         row["turned"] = json!(reverse_course);

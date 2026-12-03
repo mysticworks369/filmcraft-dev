@@ -131,6 +131,15 @@ pub struct Display {
     uploaded: u64,
 }
 
+struct RefreshOutcome {
+    exact: bool,
+    lookup_start: Instant,
+    lookup_done: Instant,
+    selected: Option<i64>,
+    presented: bool,
+    presented_at: Instant,
+}
+
 impl Display {
     pub fn new(gpu: bool) -> Self {
         let gpu = if gpu {
@@ -170,8 +179,14 @@ impl Display {
 
     /// Show the exact frame, or the nearest earlier cached one; returns whether it was exact.
     fn refresh(&mut self, server: &FrameServer, key: FrameKey) -> bool {
+        self.refresh_outcome(server, key).exact
+    }
+
+    fn refresh_outcome(&mut self, server: &FrameServer, key: FrameKey) -> RefreshOutcome {
         let (c0, t0) = (thread_cpu_time().unwrap_or_default(), Instant::now());
         let exact;
+        let selected_frame;
+        let lookup_done;
         let mut presented = false;
         if let Some((comp, dev)) = self.gpu.as_mut() {
             let selected = if let Some((policy, dir, anchor, fps)) = self.drag_selection {
@@ -195,6 +210,8 @@ impl Display {
             } else {
                 server.monitor_plan(key, Lookback::backward(6), &[])
             };
+            lookup_done = Instant::now();
+            selected_frame = selected.as_ref().map(|(k, _)| k.frame);
             exact = selected.as_ref().is_some_and(|(k, _)| *k == key);
             if let Some((k, plan)) = selected
                 && self.last != Some(k)
@@ -211,6 +228,8 @@ impl Display {
             let img = server.get(&key).map(|i| (key, i));
             exact = img.is_some();
             let near = img.or_else(|| server.nearest(key.target, key.frame, key.size, key.revision, 6).map(|i| (FrameKey { frame: key.frame - 1, ..key }, i)));
+            lookup_done = Instant::now();
+            selected_frame = near.as_ref().map(|(k, _)| k.frame);
             if let Some((k, img)) = near
                 && self.last != Some(k)
             {
@@ -221,11 +240,12 @@ impl Display {
                 presented = true;
             }
         }
+        let presented_at = Instant::now();
         if presented {
-            self.present.push(t0.elapsed());
+            self.present.push(presented_at.saturating_duration_since(t0));
         }
         self.ui_cpu += thread_cpu_time().unwrap_or_default().saturating_sub(c0);
-        exact
+        RefreshOutcome { exact, lookup_start: t0, lookup_done, selected: selected_frame, presented, presented_at }
     }
 }
 
@@ -263,6 +283,10 @@ pub struct PlayReport {
     pub exact_slots: Vec<bool>,
     #[cfg(feature = "reverse-trace")]
     pub started_frames: Vec<i64>,
+    #[cfg(feature = "reverse-trace")]
+    pub play_anchor: Option<Instant>,
+    #[cfg(feature = "reverse-trace")]
+    pub deadline_trace: Option<Value>,
     /// First presented picture after the initial frame, measured from Play (including preroll).
     pub first_motion_ms: Option<f64>,
     #[cfg(feature = "layer-probe")]
@@ -332,6 +356,12 @@ impl Bench {
         let mut exact_slots = vec![false; slots];
         let mut first_motion_ms = None;
         let t_pre = Instant::now();
+        #[cfg(feature = "reverse-trace")]
+        let trace_deadlines = std::env::var("FILMCRAFT_DEADLINE_TRACE").as_deref() == Ok("1");
+        #[cfg(feature = "reverse-trace")]
+        if trace_deadlines {
+            self.server.set_deadline_trace(true);
+        }
         loop {
             let key = FrameKey { target, frame: first, size, revision: s.revision, draft: self.draft };
             self.server.schedule_playback(key, rate, scale, &project, 1.0, true);
@@ -344,6 +374,14 @@ impl Bench {
         }
         let preroll_ms = ms(t_pre.elapsed());
         let anchor = Instant::now();
+        #[cfg(feature = "reverse-trace")]
+        let ready_at_play: Vec<bool> = if trace_deadlines {
+            (0..slots).map(|i| self.server.is_ready(&FrameKey { target, frame: first + i as i64, size, revision: s.revision, draft: self.draft })).collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "reverse-trace")]
+        let mut refreshes: Vec<(Instant, i64, f64, Instant, Instant, Option<i64>, bool, bool, Instant, Option<i64>)> = Vec::new();
         if let Some(slot) = exact_slots.first_mut() {
             *slot = display.last.is_some_and(|k| k.target == target && k.frame == first && k.revision == s.revision && k.size == size && k.draft == self.draft);
         }
@@ -360,9 +398,26 @@ impl Bench {
             due_at.entry(frame).or_insert(now);
             let key = FrameKey { target, frame, size, revision: s.revision, draft: self.draft };
             self.server.schedule_playback(key, rate, scale, &project, 1.0, false);
-            let exact = display.refresh(&self.server, key);
+            let outcome = display.refresh_outcome(&self.server, key);
+            let exact = outcome.exact;
             meter.refresh(frame, exact);
-            let presented_at = Instant::now();
+            let presented_at = outcome.presented_at;
+            #[cfg(feature = "reverse-trace")]
+            if trace_deadlines {
+                let deadline_ms = (rate.tick_of(frame + 1) - start).seconds() * 1000.0;
+                refreshes.push((
+                    now,
+                    frame,
+                    deadline_ms,
+                    outcome.lookup_start,
+                    outcome.lookup_done,
+                    outcome.selected,
+                    exact,
+                    outcome.presented,
+                    presented_at,
+                    display.last.map(|k| k.frame),
+                ));
+            }
             if first_motion_ms.is_none()
                 && display.last.is_some_and(|k| k.target == target && k.frame > first && k.revision == s.revision && k.size == size && k.draft == self.draft)
             {
@@ -390,6 +445,137 @@ impl Bench {
         std::thread::sleep(Duration::from_millis(50));
         let process_cpu = ms(process_cpu_time().unwrap_or_default().saturating_sub(p0));
         let recs: Vec<JobRecord> = self.server.take_records();
+        #[cfg(feature = "reverse-trace")]
+        let deadline_trace = if trace_deadlines {
+            use filmcraft_ui_egui::frames::DeadlineEventKind;
+            let raw_events = self.server.take_deadline_events();
+            self.server.set_deadline_trace(false);
+            let stamp = |t: Instant| if t >= anchor { ms(t - anchor) } else { -ms(anchor - t) };
+            let slot_rows: Vec<Value> = (0..slots)
+                .map(|i| {
+                    let f = first + i as i64;
+                    json!({
+                        "slot": i + 1,
+                        "frame": f,
+                        "deadline_ms": (rate.tick_of(f + 1) - start).seconds() * 1000.0,
+                        "ready_at_play": ready_at_play[i],
+                        "exact": exact_slots[i],
+                        "skipped": !due_at.contains_key(&f),
+                    })
+                })
+                .collect();
+            let refresh_rows: Vec<Value> = refreshes
+                .iter()
+                .map(|&(tick, wanted, deadline_ms, lookup_start, lookup_done, selected, exact, presented, presented_at, shown_after)| {
+                    json!({
+                        "tick_ms": stamp(tick),
+                        "wanted": wanted,
+                        "deadline_ms": deadline_ms,
+                        "lookup_start_ms": stamp(lookup_start),
+                        "lookup_done_ms": stamp(lookup_done),
+                        "selected": selected,
+                        "exact": exact,
+                        "presented": presented,
+                        "presented_ms": stamp(presented_at),
+                        "shown_after": shown_after,
+                    })
+                })
+                .collect();
+            let job_rows: Vec<Value> = recs
+                .iter()
+                .filter(|r| r.key.target == target && r.key.size == size)
+                .map(|r| {
+                    let layers: Vec<Value> = match r.layer_batch_start {
+                        Some(origin) => r
+                            .layer_spans
+                            .iter()
+                            .flatten()
+                            .map(|(item, a, b)| {
+                                json!({
+                                    "item": item.0,
+                                    "start_ms": stamp(origin + *a),
+                                    "end_ms": stamp(origin + *b),
+                                })
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    json!({
+                        "frame": r.key.frame,
+                        "revision": r.key.revision,
+                        "prio": r.prio,
+                        "queued_ms": stamp(r.queued),
+                        "started_ms": stamp(r.started),
+                        "plan_ready_ms": r.plan_ready.map(stamp),
+                        "finished_ms": stamp(r.finished),
+                        "source_wall_ms": ms(r.source_wall),
+                        "cancelled": r.cancelled,
+                        "layers": layers,
+                    })
+                })
+                .collect();
+            let event_rows: Vec<Value> = raw_events
+                .iter()
+                .filter(|e| e.key.target == target && e.key.size == size)
+                .map(|e| {
+                    let mut obj = json!({
+                        "at_ms": stamp(e.at),
+                        "frame": e.key.frame,
+                        "revision": e.key.revision,
+                    });
+                    match e.kind {
+                        DeadlineEventKind::Enqueued { prio, prefetch } => {
+                            obj["kind"] = json!("enqueued");
+                            obj["prio"] = json!(prio);
+                            obj["prefetch"] = json!(prefetch);
+                        }
+                        DeadlineEventKind::DedupReady { prio, prefetch } => {
+                            obj["kind"] = json!("dedup_ready");
+                            obj["prio"] = json!(prio);
+                            obj["prefetch"] = json!(prefetch);
+                        }
+                        DeadlineEventKind::DedupInFlight { prio, prefetch } => {
+                            obj["kind"] = json!("dedup_in_flight");
+                            obj["prio"] = json!(prio);
+                            obj["prefetch"] = json!(prefetch);
+                        }
+                        DeadlineEventKind::DedupQueued { prio, prefetch } => {
+                            obj["kind"] = json!("dedup_queued");
+                            obj["prio"] = json!(prio);
+                            obj["prefetch"] = json!(prefetch);
+                        }
+                        DeadlineEventKind::Replaced { by_frame } => {
+                            obj["kind"] = json!("replaced");
+                            obj["by_frame"] = json!(by_frame);
+                        }
+                        DeadlineEventKind::DroppedQueued { reason } => {
+                            obj["kind"] = json!("dropped_queued");
+                            obj["reason"] = json!(reason);
+                        }
+                        DeadlineEventKind::CancelledRunning { reason } => {
+                            obj["kind"] = json!("cancelled_running");
+                            obj["reason"] = json!(reason);
+                        }
+                        DeadlineEventKind::PlanEvicted => {
+                            obj["kind"] = json!("plan_evicted");
+                        }
+                    }
+                    obj
+                })
+                .collect();
+            Some(json!({
+                "first_frame": first,
+                "revision": s.revision,
+                "size": size,
+                "preroll_ms": preroll_ms,
+                "slots": slot_rows,
+                "refreshes": refresh_rows,
+                "jobs": job_rows,
+                "events": event_rows,
+            }))
+        } else {
+            None
+        };
         let mut by_frame: HashMap<i64, JobRecord> = HashMap::new();
         for r in &recs {
             if r.key.target == target && r.key.size == size {
@@ -415,6 +601,10 @@ impl Bench {
                 jobs.sort_by_key(|r| r.started);
                 jobs.iter().map(|r| r.key.frame).collect()
             },
+            #[cfg(feature = "reverse-trace")]
+            play_anchor: Some(anchor),
+            #[cfg(feature = "reverse-trace")]
+            deadline_trace,
             first_motion_ms,
             ..Default::default()
         };

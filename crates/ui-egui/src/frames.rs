@@ -179,6 +179,40 @@ struct Shared {
     /// Jobs a worker has taken from the queue (counted under the queue lock) and not yet finished
     /// recording ([`FrameServer::pending_jobs`]).
     taken: AtomicUsize,
+    #[cfg(feature = "reverse-trace")]
+    deadline_trace: AtomicBool,
+    #[cfg(feature = "reverse-trace")]
+    deadline_events: Mutex<Vec<DeadlineEvent>>,
+}
+
+#[cfg(feature = "reverse-trace")]
+#[derive(Clone, Copy, Debug)]
+pub enum DeadlineEventKind {
+    Enqueued { prio: u32, prefetch: bool },
+    DedupReady { prio: u32, prefetch: bool },
+    DedupInFlight { prio: u32, prefetch: bool },
+    DedupQueued { prio: u32, prefetch: bool },
+    Replaced { by_frame: i64 },
+    DroppedQueued { reason: &'static str },
+    CancelledRunning { reason: &'static str },
+    PlanEvicted,
+}
+
+#[cfg(feature = "reverse-trace")]
+#[derive(Clone, Copy, Debug)]
+pub struct DeadlineEvent {
+    pub at: Instant,
+    pub key: FrameKey,
+    pub kind: DeadlineEventKind,
+}
+
+#[cfg(feature = "reverse-trace")]
+impl Shared {
+    fn record_deadline(&self, key: FrameKey, kind: DeadlineEventKind) {
+        if self.deadline_trace.load(Ordering::Relaxed) {
+            self.deadline_events.lock().unwrap_or_else(PoisonError::into_inner).push(DeadlineEvent { at: Instant::now(), key, kind });
+        }
+    }
 }
 
 /// Cumulative frame-job statistics (`perf.stats`): cheap enough to keep on all the time.
@@ -430,13 +464,14 @@ impl PlanCache {
         })
     }
 
-    fn insert(&mut self, k: FrameKey, p: GpuPlan) {
+    fn insert(&mut self, k: FrameKey, p: GpuPlan) -> Vec<FrameKey> {
         self.clock += 1;
         let b = p.bytes();
         self.bytes += b;
         if let Some((_, _, old)) = self.map.insert(k, (Arc::new(p), self.clock, b)) {
             self.bytes -= old;
         }
+        let mut evicted = Vec::new();
         if self.map.len() > Self::MAX || self.bytes > Self::BUDGET {
             let mut v: Vec<(u64, FrameKey, usize)> = self.map.iter().map(|(k, v)| (v.1, *k, v.2)).collect();
             v.sort_unstable_by_key(|x| x.0);
@@ -446,8 +481,10 @@ impl PlanCache {
                 }
                 self.map.remove(&k);
                 self.bytes -= b;
+                evicted.push(k);
             }
         }
+        evicted
     }
 }
 
@@ -677,6 +714,10 @@ impl FrameServer {
             raw16: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             taken: AtomicUsize::new(0),
+            #[cfg(feature = "reverse-trace")]
+            deadline_trace: AtomicBool::new(false),
+            #[cfg(feature = "reverse-trace")]
+            deadline_events: Mutex::new(Vec::new()),
         });
         let repaint: Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
         #[cfg(not(target_arch = "wasm32"))]
@@ -862,6 +903,8 @@ impl FrameServer {
         if self.shared.done.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
             || self.shared.plans.lock().unwrap_or_else(PoisonError::into_inner).map.contains_key(&key)
         {
+            #[cfg(feature = "reverse-trace")]
+            self.shared.record_deadline(key, DeadlineEventKind::DedupReady { prio, prefetch });
             hit();
             return;
         }
@@ -879,6 +922,8 @@ impl FrameServer {
             // only prefetch, so stopping playback must not cancel it
             *running_prefetch &= prefetch;
             share(v);
+            #[cfg(feature = "reverse-trace")]
+            self.shared.record_deadline(key, DeadlineEventKind::DedupInFlight { prio, prefetch });
             hit();
             return;
         }
@@ -893,6 +938,8 @@ impl FrameServer {
                 (a, b) => a.or(b),
             };
             drop(q);
+            #[cfg(feature = "reverse-trace")]
+            self.shared.record_deadline(key, DeadlineEventKind::DedupQueued { prio, prefetch });
             hit();
             return;
         }
@@ -907,14 +954,24 @@ impl FrameServer {
             // source frames, so it holds no decoder back, and when frames take longer than a
             // refresh, cancelling each one for the next would show nothing until the mouse rests.
             let waiting = q.len();
-            q.retain(|j| !(j.prio == 0 && !j.prefetch && same_view((&key, view), (&j.key, j.view))));
+            q.retain(|j| {
+                let keep = !(j.prio == 0 && !j.prefetch && same_view((&key, view), (&j.key, j.view)));
+                #[cfg(feature = "reverse-trace")]
+                if !keep {
+                    self.shared.record_deadline(j.key, DeadlineEventKind::Replaced { by_frame: key.frame });
+                }
+                keep
+            });
             self.shared.stats.lock().unwrap_or_else(PoisonError::into_inner).replaced += waiting.saturating_sub(q.len()) as u64;
             for (k, c, prefetch, v) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-                if !prefetch && same_view((&key, view), (k, *v)) && k.frame != key.frame {
-                    c.store(true, Ordering::Relaxed);
+                if !prefetch && same_view((&key, view), (k, *v)) && k.frame != key.frame && !c.swap(true, Ordering::Relaxed) {
+                    #[cfg(feature = "reverse-trace")]
+                    self.shared.record_deadline(*k, DeadlineEventKind::CancelledRunning { reason: "replace_prio0" });
                 }
             }
         }
+        #[cfg(feature = "reverse-trace")]
+        self.shared.record_deadline(key, DeadlineEventKind::Enqueued { prio, prefetch });
         q.push_back(Job {
             #[cfg(feature = "layer-probe")]
             interactive,
@@ -1098,10 +1155,18 @@ impl FrameServer {
     /// [`retain_queue`](Self::retain_queue) with one rule for queued jobs and another for running
     /// ones (cancelled when they fail `keep_running`).
     pub fn retain_jobs(&self, keep_queued: impl Fn(&FrameKey) -> bool, keep_running: impl Fn(&FrameKey) -> bool) {
-        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).retain(|j| keep_queued(&j.key));
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).retain(|j| {
+            let keep = keep_queued(&j.key);
+            #[cfg(feature = "reverse-trace")]
+            if !keep {
+                self.shared.record_deadline(j.key, DeadlineEventKind::DroppedQueued { reason: "retain" });
+            }
+            keep
+        });
         for (k, c, ..) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-            if !keep_running(k) {
-                c.store(true, Ordering::Relaxed);
+            if !keep_running(k) && !c.swap(true, Ordering::Relaxed) {
+                #[cfg(feature = "reverse-trace")]
+                self.shared.record_deadline(*k, DeadlineEventKind::CancelledRunning { reason: "retain" });
             }
         }
     }
@@ -1109,12 +1174,35 @@ impl FrameServer {
     /// Playback stopped: drop its queued prefetch jobs and cancel the running ones (left alone,
     /// they would keep the workers busy, e.g. rendering effects for frames nobody will see).
     pub fn stop_prefetch(&self) {
-        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).retain(|j| !j.prefetch);
-        for (_, c, prefetch, _) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
-            if *prefetch {
-                c.store(true, Ordering::Relaxed);
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).retain(|j| {
+            let keep = !j.prefetch;
+            #[cfg(feature = "reverse-trace")]
+            if !keep {
+                self.shared.record_deadline(j.key, DeadlineEventKind::DroppedQueued { reason: "stop_prefetch" });
+            }
+            keep
+        });
+        for (k, c, prefetch, _) in self.shared.in_flight.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if *prefetch && !c.swap(true, Ordering::Relaxed) {
+                #[cfg(feature = "reverse-trace")]
+                self.shared.record_deadline(*k, DeadlineEventKind::CancelledRunning { reason: "stop_prefetch" });
+                #[cfg(not(feature = "reverse-trace"))]
+                let _ = k;
             }
         }
+    }
+
+    #[cfg(feature = "reverse-trace")]
+    pub fn set_deadline_trace(&self, on: bool) {
+        if on {
+            self.shared.deadline_events.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+        self.shared.deadline_trace.store(on, Ordering::Release);
+    }
+
+    #[cfg(feature = "reverse-trace")]
+    pub fn take_deadline_events(&self) -> Vec<DeadlineEvent> {
+        std::mem::take(&mut *self.shared.deadline_events.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     pub fn queue_len(&self) -> usize {
@@ -1360,11 +1448,18 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
                             let mut plans = sh.plans.lock().unwrap_or_else(PoisonError::into_inner);
-                            plans.insert(job.key, GpuPlan { plan, prepared });
+                            let evicted = plans.insert(job.key, GpuPlan { plan, prepared });
                             #[cfg(feature = "layer-probe")]
                             if profiling {
                                 plan_ready = Some(Instant::now());
                             }
+                            drop(plans);
+                            #[cfg(feature = "reverse-trace")]
+                            for evicted_key in evicted {
+                                sh.record_deadline(evicted_key, DeadlineEventKind::PlanEvicted);
+                            }
+                            #[cfg(not(feature = "reverse-trace"))]
+                            let _ = evicted;
                         }
                         pv
                     } else {

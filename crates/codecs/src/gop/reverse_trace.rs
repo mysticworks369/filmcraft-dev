@@ -3,6 +3,7 @@ use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use web_time::Instant;
 
 #[derive(Default)]
 pub struct Record {
@@ -12,6 +13,8 @@ pub struct Record {
     pub restart_pts: Option<i64>,
     pub fed_pts: Vec<i64>,
     pub output_pts: Vec<i64>,
+    pub started: Option<Instant>,
+    pub finished: Option<Instant>,
 }
 
 static REQUESTS: Mutex<Vec<Record>> = Mutex::new(Vec::new());
@@ -65,12 +68,15 @@ pub(super) struct Request {
 
 impl Request {
     pub(super) fn new(cache: usize, target_pts: i64, cached_pts: impl Iterator<Item = i64>) -> Option<Self> {
-        ACTIVE.load(Ordering::Acquire).then(|| Self { record: Record { cache, target_pts, cached_pts: cached_pts.collect(), ..Default::default() } })
+        ACTIVE
+            .load(Ordering::Acquire)
+            .then(|| Self { record: Record { cache, target_pts, cached_pts: cached_pts.collect(), started: Some(Instant::now()), ..Default::default() } })
     }
 }
 
 impl Drop for Request {
     fn drop(&mut self) {
+        self.record.finished = Some(Instant::now());
         REQUESTS.lock().unwrap_or_else(PoisonError::into_inner).push(std::mem::take(&mut self.record));
     }
 }
