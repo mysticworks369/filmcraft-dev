@@ -712,6 +712,19 @@ pub fn keeps_playback_job(off: i64, dir: i64, span: i64, behind: i64) -> bool {
     if ahead >= 0 { ahead < span } else { ahead >= behind.saturating_neg() }
 }
 
+fn preroll_frames() -> i64 {
+    #[cfg(feature = "reverse-trace")]
+    if let Some(n) = std::env::var("FILMCRAFT_PREROLL_FRAMES").ok().and_then(|v| v.parse::<i64>().ok()) {
+        return n.clamp(1, PREROLL_FRAMES);
+    }
+    PREROLL_FRAMES
+}
+
+#[cfg(feature = "layer-probe")]
+fn preroll_parallel() -> bool {
+    std::env::var("FILMCRAFT_PREROLL_PARALLEL").as_deref() == Ok("1")
+}
+
 impl FrameServer {
     /// Settings ▸ Memory ▸ frame cache budget (bytes); evicts down to it right away.
     pub fn set_cache_budget(&self, bytes: usize) {
@@ -1078,7 +1091,7 @@ impl FrameServer {
             // the frame due now; once the clock runs, the frames before it are late
             self.request_job(FrameRequest {
                 #[cfg(feature = "layer-probe")]
-                interactive: false,
+                interactive: preroll && preroll_parallel(),
                 key,
                 time: rate.tick_of(key.frame),
                 scale,
@@ -1095,7 +1108,7 @@ impl FrameServer {
         let shown_fps = rate.as_f64() * speed.abs() / step as f64;
         let source_bound = !preroll && source_cannot_keep_up(self.source_cost(key.target), shown_fps);
         let ahead = if preroll {
-            (PREROLL_FRAMES - 1).max(0)
+            (preroll_frames() - 1).max(0)
         } else if source_bound {
             SOURCE_BOUND_AHEAD
         } else {
@@ -1118,7 +1131,7 @@ impl FrameServer {
                 let late = (!preroll && dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
                 self.request_job(FrameRequest {
                     #[cfg(feature = "layer-probe")]
-                    interactive: false,
+                    interactive: preroll && preroll_parallel(),
                     key: FrameKey { frame: f, ..key },
                     time: rate.tick_of(f),
                     scale,
@@ -1147,7 +1160,7 @@ impl FrameServer {
     /// are ready.
     pub fn preroll_ready(&self, key: FrameKey, speed: f64, last: i64) -> bool {
         let step = (speed.abs().max(1.0) as i64) * if speed < 0.0 { -1 } else { 1 };
-        (0..PREROLL_FRAMES).map(|i| key.frame + i * step).filter(|f| *f >= 0 && *f <= last).all(|f| self.is_ready(&FrameKey { frame: f, ..key }))
+        (0..preroll_frames()).map(|i| key.frame + i * step).filter(|f| *f >= 0 && *f <= last).all(|f| self.is_ready(&FrameKey { frame: f, ..key }))
     }
 
     /// The estimate playback paces on, from the recent frame jobs' source phase (ms, oldest
