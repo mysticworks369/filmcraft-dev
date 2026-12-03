@@ -423,3 +423,126 @@ fn shift_alt_click_toggles_only_the_clicked_linked_side() {
         assert_eq!(*d.app().session.project, *before, "selection does not edit the document");
     }
 }
+
+/// Task 14: Option-select one linked piece, release Option, and drag 10 frames moves only that
+/// piece (clip count unchanged); normal linked selection moves both partners; Linked Selection
+/// toggle off moves only the chosen clip; repeat after a razor cut.
+#[test]
+fn move_one_linked_component() {
+    let mut d = Driver::new();
+    d.focus("Timeline");
+    // Create a clean sequence with 2 video tracks + 1 audio track, 2 linked components (V1+A1)
+    // and 1 unrelated stacked clip on V2 (total 3 clips).
+    let av_item = d.app().session.project.items.values().find(|i| i.has_video() && i.has_audio() && i.as_media().is_some()).unwrap().id;
+    let v_only = d.app().session.project.items.values().find(|i| i.has_video() && !i.has_audio() && i.as_media().is_some()).unwrap().id;
+    d.exec("file.newSequence", json!({"name": "LinkedMove", "video": 2, "audio": 1}));
+    let rate = d.app().session.sequence_rate();
+    let f60 = rate.tick_of(60);
+    let placed = d.exec("timeline.place", json!({"item": av_item.0, "track": "V1", "audioTrack": "A1", "frame": 0, "duration": f60.0}));
+    let ids: Vec<u64> = placed["clips"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    let (video_id, sound_id) = {
+        let q = d.app().session.active_sequence().unwrap();
+        let v = q.video_tracks[0].items[0].id;
+        let a = q.audio_tracks[0].items[0].id;
+        assert!(ids.contains(&v.0) && ids.contains(&a.0));
+        assert_eq!(q.video_tracks[0].items[0].link, q.audio_tracks[0].items[0].link);
+        (v, a)
+    };
+    let other_id = filmcraft_project::ClipId(
+        d.exec("timeline.place", json!({"item": v_only.0, "track": "V2", "frame": 0, "duration": f60.0}))["clips"][0].as_u64().unwrap(),
+    );
+    d.ok("ui.set", json!({"timeline": {"pps": 120.0, "scroll": 0.0, "videoTrackHeight": 56.0, "audioTrackHeight": 56.0}}));
+    d.frames(4);
+
+    let clip_count = |d: &Driver| -> usize {
+        let q = d.app().session.active_sequence().unwrap();
+        q.all_tracks().map(|t| t.items.len()).sum()
+    };
+    let start_of = |d: &Driver, cid: filmcraft_project::ClipId| d.app().session.active_sequence().unwrap().find_item(cid).unwrap().1.start;
+    let dx_10f = (rate.tick_of(10).seconds() * d.app().ui.timeline.pps) as f32;
+
+    assert_eq!(clip_count(&d), 3);
+
+    // 1. Option-click sound, release Option, and plain-drag 10 frames right:
+    //    only sound moves, video & stacked V2 clip stay at 0, clip count stays 3.
+    let before = d.app().session.project.clone();
+    let sr = d.app().auto.find(&format!("timeline.clip.{}", sound_id.0)).unwrap().rect;
+    d.ok("ui.click", json!({"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25, "modifiers": {"alt": true}}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection, vec![sound_id], "Option-click selects only sound");
+    d.ok(
+        "ui.drag",
+        json!({"from": {"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25}, "to": {"x": sr[0] + sr[2] * 0.5 + dx_10f, "y": sr[1] + sr[3] * 0.25}, "steps": 6}),
+    );
+    d.frames(3);
+    assert_eq!(clip_count(&d), 3, "plain drag after Option-select must not duplicate");
+    assert_eq!(start_of(&d, video_id), filmcraft_time::Tick::ZERO, "linked video stayed put");
+    assert_eq!(start_of(&d, other_id), filmcraft_time::Tick::ZERO, "stacked V2 clip stayed put");
+    assert!(start_of(&d, sound_id) >= rate.tick_of(8), "sound moved ~10 frames: {:?}", start_of(&d, sound_id));
+    d.exec("edit.undo", json!({}));
+    assert_eq!(*d.app().session.project, *before);
+
+    // 2. Normal linked selection ON: plain click & drag sound moves BOTH sound and video.
+    d.exec("timeline.select", json!({"clips": []}));
+    d.frames(2);
+    let sr = d.app().auto.find(&format!("timeline.clip.{}", sound_id.0)).unwrap().rect;
+    d.ok("ui.click", json!({"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25}));
+    d.frames(2);
+    assert_eq!(d.app().session.state.selection.len(), 2, "normal click selects linked pair");
+    d.ok(
+        "ui.drag",
+        json!({"from": {"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25}, "to": {"x": sr[0] + sr[2] * 0.5 + dx_10f, "y": sr[1] + sr[3] * 0.25}, "steps": 6}),
+    );
+    d.frames(3);
+    assert_eq!(clip_count(&d), 3);
+    assert_eq!(start_of(&d, video_id), start_of(&d, sound_id), "both linked partners moved together");
+    assert!(start_of(&d, sound_id) >= rate.tick_of(8));
+    assert_eq!(start_of(&d, other_id), filmcraft_time::Tick::ZERO);
+    d.exec("edit.undo", json!({}));
+    assert_eq!(*d.app().session.project, *before);
+
+    // 3. Linked Selection OFF via toolbar toggle: plain click & drag moves ONLY the chosen clip.
+    d.exec("timeline.select", json!({"clips": []}));
+    d.ok("ui.click", json!({"id": "timeline.toggle.linked"}));
+    d.frames(2);
+    assert!(!d.app().session.state.linked_selection, "toolbar toggle turned Linked Selection off");
+    let sr = d.app().auto.find(&format!("timeline.clip.{}", sound_id.0)).unwrap().rect;
+    d.ok("ui.click", json!({"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25}));
+    d.frames(2);
+    assert_eq!(d.app().session.state.selection, vec![sound_id]);
+    d.ok(
+        "ui.drag",
+        json!({"from": {"x": sr[0] + sr[2] * 0.5, "y": sr[1] + sr[3] * 0.25}, "to": {"x": sr[0] + sr[2] * 0.5 + dx_10f, "y": sr[1] + sr[3] * 0.25}, "steps": 6}),
+    );
+    d.frames(3);
+    assert_eq!(clip_count(&d), 3);
+    assert_eq!(start_of(&d, video_id), filmcraft_time::Tick::ZERO);
+    assert!(start_of(&d, sound_id) >= rate.tick_of(8));
+    assert_eq!(start_of(&d, other_id), filmcraft_time::Tick::ZERO);
+    d.exec("edit.undo", json!({}));
+    d.ok("ui.click", json!({"id": "timeline.toggle.linked"}));
+    d.frames(2);
+    assert!(d.app().session.state.linked_selection);
+
+    // 4. Repeat after a razor cut at frame 30: right-half linked pair keeps independent Option-select drag.
+    d.exec("timeline.razor", json!({"clip": video_id.0, "time": rate.tick_of(30).0}));
+    d.frames(3);
+    assert_eq!(clip_count(&d), 5);
+    let (v_right, a_right) = {
+        let q = d.app().session.active_sequence().unwrap();
+        (q.video_tracks[0].items[1].id, q.audio_tracks[0].items[1].id)
+    };
+    let r_start0 = start_of(&d, a_right);
+    let ar = d.app().auto.find(&format!("timeline.clip.{}", a_right.0)).unwrap().rect;
+    d.ok("ui.click", json!({"x": ar[0] + ar[2] * 0.5, "y": ar[1] + ar[3] * 0.25, "modifiers": {"alt": true}}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.selection, vec![a_right]);
+    d.ok(
+        "ui.drag",
+        json!({"from": {"x": ar[0] + ar[2] * 0.5, "y": ar[1] + ar[3] * 0.25}, "to": {"x": ar[0] + ar[2] * 0.5 + dx_10f, "y": ar[1] + ar[3] * 0.25}, "steps": 6}),
+    );
+    d.frames(3);
+    assert_eq!(clip_count(&d), 5, "clip count stays 5 after moving one side post-razor");
+    assert_eq!(start_of(&d, v_right), r_start0, "right-half video stayed put");
+    assert!(start_of(&d, a_right) >= r_start0 + rate.tick_of(8), "right-half sound moved ~10 frames");
+}
