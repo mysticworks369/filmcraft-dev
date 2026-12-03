@@ -467,7 +467,7 @@ pub fn grab_at_view(seq: &Sequence, layout: &Layout, pos: Pos2, tool: Tool, mods
     if let Hit::Clip { track, clip, edge } = h
         && (tool == Tool::Pen || (tool == Tool::Selection && edge.is_none()))
     {
-        if super::timeline_volume::on_line(seq, layout, clip, pos) {
+        if super::timeline_volume::on_line_view(seq, layout, clip, pos, view) {
             return Grab::Volume { track, clip };
         }
         if let Some(v) = view

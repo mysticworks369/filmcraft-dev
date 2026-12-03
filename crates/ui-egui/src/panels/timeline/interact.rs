@@ -712,7 +712,7 @@ fn start_line_drag(
             crate::panels::timeline_volume::add_and_drag_audio(app, ui, seq, layout, clip, p);
             None
         }
-        (None, true, false) => crate::panels::timeline_volume::start(seq, layout, clip, p).map(Drag::Volume),
+        (None, true, false) => crate::panels::timeline_volume::start_audio(seq, layout, clip, p, &app.ui.timeline).map(Drag::Volume),
         (None, false, _) => {
             crate::panels::timeline_volume::add_keyframe(app, seq, layout, clip, p.x);
             None
@@ -1785,7 +1785,7 @@ fn handle_clip_double_click(app: &mut FilmcraftApp, resp: &egui::Response, seq: 
         return true;
     }
     if let Hit::Clip { clip, edge: None, .. } = hit(seq, layout, p) {
-        if crate::panels::timeline_volume::on_line(seq, layout, clip, p) {
+        if crate::panels::timeline_volume::on_line_view(seq, layout, clip, p, Some(&app.ui.timeline)) {
             crate::panels::timeline_volume::add_keyframe(app, seq, layout, clip, p.x);
             return true;
         }

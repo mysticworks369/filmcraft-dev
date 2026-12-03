@@ -70,7 +70,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
     ],
     &[("Label", "edit.label")],
     &[("Add Marker", "markers.add")],
-    &[("Speed/Duration…", "clip.speedDuration"), ("Clip Keyframes", "clip.showKeyframes"), ("Scene Edit Detection…", "clip.sceneEditDetection")],
+    &[("Speed/Duration…", "clip.speedDuration"), ("Keyframes", "clip.showKeyframes"), ("Scene Edit Detection…", "clip.sceneEditDetection")],
     &[
         ("Frame Hold Options…", "clip.frameHoldOptions"),
         ("Add Frame Hold", "clip.frameHold"),
@@ -318,29 +318,63 @@ pub(super) fn multicam_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, picked: &
     }
 }
 
-/// The clip menu's Clip Keyframes submenu for video clips: None, Opacity, or Time Remapping ▸ Speed.
+/// The clip menu's Keyframes submenu for both video and audio clips:
+/// - Video clips: None, Opacity, Time Remapping ▸ Speed
+/// - Audio clips: Volume, Panner
+///
+/// Selecting an active lane also illuminates that track's header keyframe diamond.
 pub(super) fn clip_keyframes_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, picked: &[&TrackItem]) {
-    let video_clips: Vec<&TrackItem> = picked.iter().copied().filter(|it| seq.video_tracks.iter().any(|t| t.item(it.id).is_some())).collect();
-    let current = video_clips.first().map(|it| app.ui.timeline.video_clip_lane(it));
-    let any_unfrozen = video_clips.iter().any(|it| it.frame_hold.is_none());
-    ui.add_enabled_ui(!video_clips.is_empty(), |ui| {
-        let r = ui.menu_button(tl!("Clip Keyframes"), |ui| {
-            let mut pick_lane = |ui: &mut egui::Ui, id: &str, label: &str, lane: crate::state::VideoClipLane, enabled: bool| {
-                let text = if current == Some(lane) { format!("✓ {label}") } else { label.to_string() };
-                let btn = ui.add_enabled(enabled, egui::Button::new(text));
-                app.auto.add(&format!("timeline.clipMenu.clipKeyframes.{id}"), btn.rect, label);
-                if btn.clicked() {
-                    for it in &video_clips {
-                        app.ui.timeline.video_clip_lanes.insert(it.id.0, lane);
+    let video_clips: Vec<(TrackId, &TrackItem)> =
+        picked.iter().copied().filter_map(|it| seq.video_tracks.iter().find(|t| t.item(it.id).is_some()).map(|t| (t.id, it))).collect();
+    let audio_clips: Vec<(TrackId, &TrackItem)> =
+        picked.iter().copied().filter_map(|it| seq.audio_tracks.iter().find(|t| t.item(it.id).is_some()).map(|t| (t.id, it))).collect();
+    let cur_v = video_clips.first().map(|(_, it)| app.ui.timeline.video_clip_lane(it));
+    let cur_a = audio_clips.first().map(|(_, it)| app.ui.timeline.audio_clip_lane(it));
+    let any_unfrozen = video_clips.iter().any(|(_, it)| it.frame_hold.is_none());
+    let enabled = !video_clips.is_empty() || !audio_clips.is_empty();
+    ui.add_enabled_ui(enabled, |ui| {
+        let r = ui.menu_button(tl!("Keyframes"), |ui| {
+            if !video_clips.is_empty() {
+                let mut pick_v = |ui: &mut egui::Ui, id: &str, label: &str, lane: crate::state::VideoClipLane, ok: bool| {
+                    let text = if cur_v == Some(lane) { format!("✓ {label}") } else { label.to_string() };
+                    let btn = ui.add_enabled(ok, egui::Button::new(text));
+                    app.auto.add(&format!("timeline.clipMenu.clipKeyframes.{id}"), btn.rect, label);
+                    if btn.clicked() {
+                        for &(tid, it) in &video_clips {
+                            app.ui.timeline.video_clip_lanes.insert(it.id.0, lane);
+                            if lane != crate::state::VideoClipLane::None {
+                                app.ui.expanded_kf_tracks.insert(tid.0);
+                            }
+                        }
+                        ui.close();
                     }
-                    ui.close();
-                }
-            };
-            pick_lane(ui, "none", tl!("None"), crate::state::VideoClipLane::None, true);
-            pick_lane(ui, "opacity", tl!("Opacity"), crate::state::VideoClipLane::Opacity, true);
-            let speed_label = format!("{}: {}", tl!("Time Remapping"), tl!("Speed"));
-            pick_lane(ui, "speed", &speed_label, crate::state::VideoClipLane::Speed, any_unfrozen);
+                };
+                pick_v(ui, "none", tl!("None"), crate::state::VideoClipLane::None, true);
+                pick_v(ui, "opacity", tl!("Opacity"), crate::state::VideoClipLane::Opacity, true);
+                let speed_label = format!("{}: {}", tl!("Time Remapping"), tl!("Speed"));
+                pick_v(ui, "speed", &speed_label, crate::state::VideoClipLane::Speed, any_unfrozen);
+            }
+            if !video_clips.is_empty() && !audio_clips.is_empty() {
+                ui.separator();
+            }
+            if !audio_clips.is_empty() {
+                let mut pick_a = |ui: &mut egui::Ui, id: &str, label: &str, lane: crate::state::AudioClipLane| {
+                    let text = if cur_a == Some(lane) { format!("✓ {label}") } else { label.to_string() };
+                    let btn = ui.button(text);
+                    app.auto.add(&format!("timeline.clipMenu.clipKeyframes.{id}"), btn.rect, label);
+                    if btn.clicked() {
+                        for &(tid, it) in &audio_clips {
+                            app.ui.timeline.track_lanes.remove(&tid.0);
+                            app.ui.timeline.audio_clip_lanes.insert(it.id.0, lane);
+                            app.ui.expanded_kf_tracks.insert(tid.0);
+                        }
+                        ui.close();
+                    }
+                };
+                pick_a(ui, "volume", tl!("Volume"), crate::state::AudioClipLane::Volume);
+                pick_a(ui, "panner", tl!("Panner"), crate::state::AudioClipLane::Panner);
+            }
         });
-        app.auto.add("timeline.clipMenu.clip.showKeyframes", r.response.rect, tl!("Clip Keyframes"));
+        app.auto.add("timeline.clipMenu.clip.showKeyframes", r.response.rect, tl!("Keyframes"));
     });
 }

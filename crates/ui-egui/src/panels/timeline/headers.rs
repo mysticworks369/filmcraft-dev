@@ -236,7 +236,7 @@ fn header_clip_keyframe_controls(
     label: &str,
     t: &Tokens,
 ) {
-    use crate::state::VideoClipLane;
+    use crate::state::{AudioClipLane, VideoClipLane};
 
     let selected_clip = tr.items.iter().find(|it| app.session.state.selection.contains(&it.id));
     if selected_clip.is_none() {
@@ -278,11 +278,15 @@ fn header_clip_keyframe_controls(
 
     let Some(it) = selected_clip else { return };
     let cid = it.id;
-    let lane = if r.kind == TrackKind::Video { app.ui.timeline.video_clip_lane(it) } else { VideoClipLane::None };
+    let v_lane = if r.kind == TrackKind::Video { app.ui.timeline.video_clip_lane(it) } else { VideoClipLane::None };
+    let a_lane = if r.kind == TrackKind::Audio { app.ui.timeline.audio_clip_lane(it) } else { AudioClipLane::Volume };
     let (eff, param) = if r.kind == TrackKind::Audio {
-        ("volume", "level")
+        match a_lane {
+            AudioClipLane::Volume => ("volume", "level"),
+            AudioClipLane::Panner => ("panner", "balance"),
+        }
     } else {
-        match lane {
+        match v_lane {
             VideoClipLane::Speed => ("time_remap", "speed"),
             VideoClipLane::Opacity | VideoClipLane::None => ("opacity", "opacity"),
         }
@@ -316,7 +320,7 @@ fn header_clip_keyframe_controls(
     ui.painter().rect_stroke(add_r, 3.0, Stroke::new(1.0, amber_border), StrokeKind::Inside);
     ui.painter().text(add_r.center(), Align2::CENTER_CENTER, "◆", Tokens::ui(10.5), amber);
     if aresp.clicked() {
-        if r.kind == TrackKind::Video && lane == VideoClipLane::None {
+        if r.kind == TrackKind::Video && v_lane == VideoClipLane::None {
             app.ui.timeline.video_clip_lanes.insert(cid.0, VideoClipLane::Opacity);
         }
         crate::panels::timeline_volume::toggle_keyframe_at_playhead(app, cid, eff, param);
@@ -338,37 +342,67 @@ fn header_clip_keyframe_controls(
     let tab_y = if hrect.height() >= 52.0 { hrect.min.y + 46.5 } else { hrect.min.y + 41.5 };
     let tab_r = Rect::from_center_size(pos2(cx, tab_y), vec2(56.0, 13.0));
     if tab_r.max.y <= visible.max.y + 2.0 && tab_r.min.y >= visible.min.y {
+        header_lane_tab(app, ui, r, cid, v_lane, a_lane, visible, tab_r, label, t, amber, amber_border);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_lane_tab(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    r: &Row,
+    cid: filmcraft_project::ClipId,
+    v_lane: crate::state::VideoClipLane,
+    a_lane: crate::state::AudioClipLane,
+    visible: Rect,
+    tab_r: Rect,
+    label: &str,
+    t: &Tokens,
+    amber: Color32,
+    amber_border: Color32,
+) {
+    use crate::state::{AudioClipLane, VideoClipLane};
+    let (txt, fg, border_col, hover_tip) = if r.kind == TrackKind::Video {
+        match v_lane {
+            VideoClipLane::Speed => ("Speed ▾", amber, amber_border, "Click to switch between Opacity and Speed"),
+            VideoClipLane::Opacity | VideoClipLane::None => ("Opacity ▾", t.text, t.separator, "Click to switch between Opacity and Speed"),
+        }
+    } else {
+        match a_lane {
+            AudioClipLane::Volume => (
+                "Volume ▾",
+                Color32::from_rgb(0x86, 0xef, 0xac),
+                Color32::from_rgba_unmultiplied(0x4a, 0xde, 0x80, 120),
+                "Click to switch between Volume and Panner",
+            ),
+            AudioClipLane::Panner => (
+                "Panner ▾",
+                Color32::from_rgb(0x38, 0xbd, 0xf8),
+                Color32::from_rgba_unmultiplied(0x38, 0xbd, 0xf8, 165),
+                "Click to switch between Volume and Panner",
+            ),
+        }
+    };
+    app.auto.add(&format!("timeline.track.{label}.clipLane"), tab_r, "Cycle clip keyframe lane");
+    let lresp = ui.interact(tab_r.intersect(visible), ui.make_persistent_id(("kf-lane", r.track.0)), Sense::click()).on_hover_text(hover_tip);
+    let bg = if lresp.hovered() { t.hover } else { Color32::from_rgba_unmultiplied(24, 27, 33, 220) };
+    ui.painter().rect_filled(tab_r, 3.0, bg);
+    ui.painter().rect_stroke(tab_r, 3.0, Stroke::new(1.0, border_col), StrokeKind::Inside);
+    ui.painter().text(tab_r.center(), Align2::CENTER_CENTER, txt, Tokens::ui(9.0), fg);
+    if lresp.clicked() {
         if r.kind == TrackKind::Video {
-            let (txt, fg, border_col) = match lane {
-                VideoClipLane::Speed => ("Speed ▾", amber, amber_border),
-                VideoClipLane::Opacity | VideoClipLane::None => ("Opacity ▾", t.text, t.separator),
+            let next_lane = match v_lane {
+                VideoClipLane::Opacity | VideoClipLane::None => VideoClipLane::Speed,
+                VideoClipLane::Speed => VideoClipLane::Opacity,
             };
-            app.auto.add(&format!("timeline.track.{label}.clipLane"), tab_r, "Cycle clip keyframe lane");
-            let lresp = ui
-                .interact(tab_r.intersect(visible), ui.make_persistent_id(("kf-lane", r.track.0)), Sense::click())
-                .on_hover_text("Click to switch between Opacity and Speed");
-            let bg = if lresp.hovered() { t.hover } else { Color32::from_rgba_unmultiplied(24, 27, 33, 220) };
-            ui.painter().rect_filled(tab_r, 3.0, bg);
-            ui.painter().rect_stroke(tab_r, 3.0, Stroke::new(1.0, border_col), StrokeKind::Inside);
-            ui.painter().text(tab_r.center(), Align2::CENTER_CENTER, txt, Tokens::ui(9.0), fg);
-            if lresp.clicked() {
-                let next_lane = match lane {
-                    VideoClipLane::Opacity | VideoClipLane::None => VideoClipLane::Speed,
-                    VideoClipLane::Speed => VideoClipLane::Opacity,
-                };
-                app.ui.timeline.video_clip_lanes.insert(cid.0, next_lane);
-            }
+            app.ui.timeline.video_clip_lanes.insert(cid.0, next_lane);
         } else {
-            let audio_accent = Color32::from_rgb(0x86, 0xef, 0xac);
-            let audio_border = Color32::from_rgba_unmultiplied(0x4a, 0xde, 0x80, 120);
-            app.auto.add(&format!("timeline.track.{label}.clipLane"), tab_r, "Audio clip keyframe lane");
-            let lresp = ui
-                .interact(tab_r.intersect(visible), ui.make_persistent_id(("kf-lane", r.track.0)), Sense::click())
-                .on_hover_text("Audio clip Volume keyframes");
-            let bg = if lresp.hovered() { t.hover } else { Color32::from_rgba_unmultiplied(24, 27, 33, 220) };
-            ui.painter().rect_filled(tab_r, 3.0, bg);
-            ui.painter().rect_stroke(tab_r, 3.0, Stroke::new(1.0, audio_border), StrokeKind::Inside);
-            ui.painter().text(tab_r.center(), Align2::CENTER_CENTER, "Volume", Tokens::ui(9.0), audio_accent);
+            let next_lane = match a_lane {
+                AudioClipLane::Volume => AudioClipLane::Panner,
+                AudioClipLane::Panner => AudioClipLane::Volume,
+            };
+            app.ui.timeline.track_lanes.remove(&r.track.0);
+            app.ui.timeline.audio_clip_lanes.insert(cid.0, next_lane);
         }
     }
 }
@@ -442,7 +476,6 @@ fn header_line_buttons(
         if let Some(a) = crate::panels::voiceover::header_button(app, ui, r.track, vr, visible, label, t) {
             *vo_action = Some(a);
         }
-        let kr = small(x + 64.0, upper_y);
-        crate::panels::timeline_automation::header_button(app, ui, seq, r, kr, visible, label, t);
+        let _ = seq;
     }
 }

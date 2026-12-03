@@ -20,12 +20,13 @@ use super::timeline::{Layout, Row};
 use super::timeline_hit::EDGE_PX;
 use crate::FilmcraftApp;
 use crate::icons::{self, Icon};
-use crate::state::{KeyframeRef, TimelineView, Tool, VideoClipLane};
+use crate::state::{AudioClipLane, KeyframeRef, TimelineView, Tool, VideoClipLane};
 use crate::theme::Tokens;
 
 const LINE_HIT_PX: f32 = 6.0;
 const KEY_COL: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
 const KEY_SEL_COL: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
+const PAN_LINE_COL: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
 const SPEED_LINE_COL: Color32 = Color32::from_rgb(0xf0, 0xc0, 0x50);
 const SPEED_KEY_COL: Color32 = Color32::from_rgb(0xff, 0xd8, 0x70);
 const SPEED_TOP_PCT: f64 = 400.0;
@@ -69,7 +70,7 @@ fn paint_selected_diamond(p: &egui::Painter, at: Pos2) {
 /// across the compact clip body at minimized track heights so Volume / Speed / Opacity keyframes
 /// stay visible and draggable.
 fn band(body: Rect) -> Rect {
-    let top = if body.height() >= 28.0 { body.min.y + 17.0 } else { body.min.y + 3.0 };
+    let top = if body.height() >= 28.0 { body.min.y + 19.0 } else { body.min.y + 3.0 };
     Rect::from_min_max(pos2(body.min.x, top), pos2(body.max.x, body.max.y - 3.0))
 }
 
@@ -77,9 +78,55 @@ fn level(it: &TrackItem) -> Option<&Param> {
     it.effect("volume")?.param("level")
 }
 
+fn audio_lane_spec(lane: AudioClipLane) -> (&'static str, &'static str, &'static str) {
+    match lane {
+        AudioClipLane::Volume => ("volume", "level", "volume"),
+        AudioClipLane::Panner => ("panner", "balance", "panner"),
+    }
+}
+
+fn audio_param(it: &TrackItem, lane: AudioClipLane) -> Option<&Param> {
+    let (eff, pid, _) = audio_lane_spec(lane);
+    it.effect(eff)?.param(pid)
+}
+
+fn pan_to_pos(bal: f64) -> f32 {
+    // -100 L = top (1.0), 0 Center = middle (0.5), +100 R = bottom (0.0)
+    ((100.0 - bal.clamp(-100.0, 100.0)) / 200.0) as f32
+}
+
+fn pos_to_pan(pos: f32) -> f64 {
+    (100.0 - pos.clamp(0.0, 1.0) as f64 * 200.0).clamp(-100.0, 100.0)
+}
+
 /// The level (dB) the clip plays at timeline time `t`.
 fn level_at(it: &TrackItem, t: Tick) -> f64 {
     level(it).map_or(0.0, |p| p.f64_at(it.source_time_at(t)))
+}
+
+fn audio_val_at(it: &TrackItem, lane: AudioClipLane, t: Tick) -> f64 {
+    match lane {
+        AudioClipLane::Volume => level_at(it, t),
+        AudioClipLane::Panner => audio_param(it, lane).map_or(0.0, |p| p.f64_at(it.source_time_at(t)).clamp(-100.0, 100.0)),
+    }
+}
+
+fn audio_y_of(body: Rect, lane: AudioClipLane, val: f64) -> f32 {
+    let b = band(body);
+    let pos = match lane {
+        AudioClipLane::Volume => db_to_pos(val),
+        AudioClipLane::Panner => pan_to_pos(val),
+    };
+    b.max.y - pos * b.height()
+}
+
+fn audio_val_from_y(body: Rect, lane: AudioClipLane, y: f32) -> f64 {
+    let b = band(body);
+    let pos = (b.max.y - y) / b.height().max(1.0);
+    match lane {
+        AudioClipLane::Volume => pos_to_db(pos),
+        AudioClipLane::Panner => pos_to_pan(pos),
+    }
 }
 
 /// The clip's Volume as a gain at timeline time `t`, for its waveform (1 when Volume is off or
@@ -105,40 +152,73 @@ fn t_at(it: &TrackItem, body: Rect, x: f32) -> Tick {
     Tick(it.start.0.saturating_add((f * it.duration.0 as f64) as i64))
 }
 
+#[cfg(test)]
 fn y_of(body: Rect, db: f64) -> f32 {
     let b = band(body);
     b.max.y - db_to_pos(db) * b.height()
 }
 
-/// The line from `x0` to `x1`; keyframes bend it, so it then gets a point every 2 px.
-fn line(it: &TrackItem, body: Rect, x0: f32, x1: f32) -> Vec<Pos2> {
-    let n = if level(it).is_some_and(Param::is_animated) { (((x1 - x0) / 2.0).ceil() as usize).clamp(1, 4096) } else { 1 };
+fn audio_line(it: &TrackItem, body: Rect, lane: AudioClipLane, x0: f32, x1: f32) -> Vec<Pos2> {
+    let n = if audio_param(it, lane).is_some_and(Param::is_animated) { (((x1 - x0) / 2.0).ceil() as usize).clamp(1, 4096) } else { 1 };
     (0..=n)
         .map(|i| {
             let x = x0 + (x1 - x0) * i as f32 / n as f32;
-            pos2(x, y_of(body, level_at(it, t_at(it, body, x))))
+            pos2(x, audio_y_of(body, lane, audio_val_at(it, lane, t_at(it, body, x))))
         })
         .collect()
 }
 
 /// The keyframes: media time and where each is drawn.
-fn keys(it: &TrackItem, body: Rect) -> Vec<(Tick, Pos2)> {
-    let Some(p) = level(it) else { return Vec::new() };
-    p.keyframes.iter().map(|k| (k.time, pos2(x_of(it, body, timeline_time(it, k.time)), y_of(body, k.value.as_f64().unwrap_or(0.0))))).collect()
+fn audio_keys(it: &TrackItem, body: Rect, lane: AudioClipLane) -> Vec<(Tick, Pos2)> {
+    let Some(p) = audio_param(it, lane) else { return Vec::new() };
+    p.keyframes.iter().map(|k| (k.time, pos2(x_of(it, body, timeline_time(it, k.time)), audio_y_of(body, lane, k.value.as_f64().unwrap_or(0.0))))).collect()
 }
 
-/// Draw the line over an audio clip drawn at `body`: white with a dark shadow.
+#[cfg(test)]
+fn line(it: &TrackItem, body: Rect, x0: f32, x1: f32) -> Vec<Pos2> {
+    audio_line(it, body, AudioClipLane::Volume, x0, x1)
+}
+
+#[cfg(test)]
+fn keys(it: &TrackItem, body: Rect) -> Vec<(Tick, Pos2)> {
+    audio_keys(it, body, AudioClipLane::Volume)
+}
+
+/// Draw the Volume line over an audio clip drawn at `body`.
 pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
+    paint_audio(p, body, it, AudioClipLane::Volume);
+}
+
+/// Draw the active audio clip keyframe lane (Volume or Panner) over an audio clip at `body`.
+pub fn paint_audio(p: &egui::Painter, body: Rect, it: &TrackItem, lane: AudioClipLane) {
     let vis = p.clip_rect().intersect(body);
     if band(body).height() < 6.0 || vis.width() <= 0.0 {
         return;
     }
     let p = p.with_clip_rect(vis);
-    let pts = line(it, body, vis.min.x, vis.max.x);
+    if lane == AudioClipLane::Panner {
+        // Subtle dashed 0 (Center) stereo reference line across the clip.
+        let cy = audio_y_of(body, lane, 0.0);
+        let mut gx = vis.min.x;
+        let dash_col = Color32::from_white_alpha(65);
+        while gx < vis.max.x {
+            p.line_segment([pos2(gx, cy), pos2((gx + 4.0).min(vis.max.x), cy)], Stroke::new(1.0, dash_col));
+            gx += 8.0;
+        }
+    }
+    let pts = audio_line(it, body, lane, vis.min.x, vis.max.x);
+    let line_col = match lane {
+        AudioClipLane::Volume => Color32::WHITE,
+        AudioClipLane::Panner => PAN_LINE_COL,
+    };
+    let key_col = match lane {
+        AudioClipLane::Volume => KEY_COL,
+        AudioClipLane::Panner => Color32::from_rgb(0x7d, 0xd3, 0xfc),
+    };
     p.add(egui::Shape::line(pts.iter().map(|q| *q + vec2(0.0, 1.0)).collect(), Stroke::new(1.0, Color32::BLACK)));
-    p.add(egui::Shape::line(pts, Stroke::new(1.0, Color32::WHITE)));
-    for (_, c) in keys(it, body).into_iter().filter(|(_, c)| vis.expand(6.0).contains(*c)) {
-        icons::paint(&p, Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, KEY_COL);
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+    for (_, c) in audio_keys(it, body, lane).into_iter().filter(|(_, c)| vis.expand(6.0).contains(*c)) {
+        icons::paint(&p, Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, key_col);
     }
 }
 
@@ -146,6 +226,7 @@ pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragKind {
     Volume,
+    Panner,
     Speed,
     Opacity,
 }
@@ -183,42 +264,64 @@ fn body(layout: &Layout, r: &Row, it: &TrackItem) -> Rect {
 
 /// Whether `pos` is on `clip`'s Volume line, within [`LINE_HIT_PX`] px.
 pub fn on_line(seq: &Sequence, layout: &Layout, clip: ClipId, pos: Pos2) -> bool {
+    on_line_view(seq, layout, clip, pos, None)
+}
+
+/// Whether `pos` is on `clip`'s active audio keyframe line (Volume or Panner), within [`LINE_HIT_PX`] px.
+pub fn on_line_view(seq: &Sequence, layout: &Layout, clip: ClipId, pos: Pos2, view: Option<&TimelineView>) -> bool {
     let Some((r, it)) = find(seq, layout, clip) else { return false };
     if r.kind != TrackKind::Audio || r.lane || seq.track(r.track).is_none_or(|t| t.locked) {
         return false;
     }
+    let lane = view.map_or(AudioClipLane::Volume, |v| v.audio_clip_lane(it));
     let body = body(layout, r, it);
-    band(body).height() >= 6.0 && (pos.y - y_of(body, level_at(it, t_at(it, body, pos.x)))).abs() <= LINE_HIT_PX
+    band(body).height() >= 6.0 && (pos.y - audio_y_of(body, lane, audio_val_at(it, lane, t_at(it, body, pos.x)))).abs() <= LINE_HIT_PX
 }
 
-/// A press on `clip`'s line at `at` that became a drag.
+/// A press on `clip`'s Volume line at `at` that became a drag.
 pub fn start(seq: &Sequence, layout: &Layout, clip: ClipId, at: Pos2) -> Option<LineDrag> {
+    start_audio_lane(seq, layout, clip, AudioClipLane::Volume, at)
+}
+
+/// A press on `clip`'s active audio line (Volume or Panner) at `at` that became a drag.
+pub fn start_audio(seq: &Sequence, layout: &Layout, clip: ClipId, at: Pos2, view: &TimelineView) -> Option<LineDrag> {
+    let (_, it) = find(seq, layout, clip)?;
+    start_audio_lane(seq, layout, clip, view.audio_clip_lane(it), at)
+}
+
+fn start_audio_lane(seq: &Sequence, layout: &Layout, clip: ClipId, lane: AudioClipLane, at: Pos2) -> Option<LineDrag> {
     let (r, it) = find(seq, layout, clip)?;
     let b = body(layout, r, it);
     let t = t_at(it, b, at.x);
     let m = it.source_time_at(t);
-    let keys = level(it).filter(|p| p.is_animated()).map_or([None, None], |p| {
+    let keys = audio_param(it, lane).filter(|p| p.is_animated()).map_or([None, None], |p| {
         let i = p.keyframes.partition_point(|k| k.time <= m);
         let kv = |j: Option<usize>| j.and_then(|j| p.keyframes.get(j)).map(|k| (k.time, k.value.as_f64().unwrap_or(0.0)));
         [kv(i.checked_sub(1)), kv(Some(i))]
     });
-    Some(LineDrag { clip, kind: DragKind::Volume, from: level_at(it, t), y: at.y, band_h: band(b).height().max(1.0), keys, last: None })
+    let kind = match lane {
+        AudioClipLane::Volume => DragKind::Volume,
+        AudioClipLane::Panner => DragKind::Panner,
+    };
+    Some(LineDrag { clip, kind, from: audio_val_at(it, lane, t), y: at.y, band_h: band(b).height().max(1.0), keys, last: None })
 }
 
 /// Follow the pointer, now at height `y`. The clip changes as the line moves.
 pub fn drag(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layout, mut d: LineDrag, y: f32) -> LineDrag {
     let Some((r, it)) = find(seq, layout, d.clip) else { return d };
     let h = match d.kind {
-        DragKind::Volume => band(body(layout, r, it)).height().max(1.0),
+        DragKind::Volume | DragKind::Panner => band(body(layout, r, it)).height().max(1.0),
         DragKind::Speed | DragKind::Opacity => d.band_h.max(1.0),
     };
     let val = match d.kind {
         DragKind::Volume => pos_to_db(db_to_pos(d.from) + (d.y - y) / h),
+        DragKind::Panner => pos_to_pan(pan_to_pos(d.from) + (d.y - y) / h),
         DragKind::Speed => pos_to_speed(speed_to_pos(d.from) + (d.y - y) / h),
         DragKind::Opacity => ((d.from / 100.0 + ((d.y - y) / h) as f64).clamp(0.0, 1.0)) * 100.0,
     };
     match d.kind {
         DragKind::Volume => tip(ui, val),
+        DragKind::Panner => pan_tip(ui, val),
         DragKind::Speed | DragKind::Opacity => percent_tip(ui, val),
     }
     if d.last == Some(val) {
@@ -227,6 +330,7 @@ pub fn drag(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layo
     let begin = d.last.is_none();
     let (effect, param, min_v, max_v) = match d.kind {
         DragKind::Volume => ("volume", "level", FADER_MIN_DB, FADER_MAX_DB),
+        DragKind::Panner => ("panner", "balance", -100.0, 100.0),
         DragKind::Speed => ("time_remap", "speed", MIN_SPEED_PCT, MAX_SPEED_PCT),
         DragKind::Opacity => ("opacity", "opacity", 0.0, 100.0),
     };
@@ -244,21 +348,23 @@ pub fn drag(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layo
     d
 }
 
-/// Pen tool, double-click, or Cmd/Ctrl-click on `clip`'s line at `x`: add a keyframe there and
-/// select it on the Timeline.
+/// Pen tool, double-click, or Cmd/Ctrl-click on `clip`'s active audio line (Volume or Panner) at
+/// `x`: add a keyframe there and select it on the Timeline.
 pub fn add_keyframe(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, clip: ClipId, x: f32) -> Option<(usize, Tick)> {
     let (r, it) = find(seq, layout, clip)?;
+    let lane = app.ui.timeline.audio_clip_lane(it);
+    let (eff, pid, _) = audio_lane_spec(lane);
     let rate = seq.settings.frame_rate;
     let last_f = last_playable_frame(it, rate);
     let t = rate.snap_nearest(t_at(it, body(layout, r, it), x)).clamp(it.start, last_f);
     let mt = it.moving_source_time_at(t);
-    run(app, vec![("effects.addKeyframe", json!({"clip": clip.0, "effect": "volume", "param": "level", "time": t.0}))]);
+    run(app, vec![("effects.addKeyframe", json!({"clip": clip.0, "effect": eff, "param": pid, "time": t.0}))]);
     let (idx, kf_time, kr) = {
         let seq_after = app.session.active_sequence()?;
         let (_, it_after) = seq_after.find_item(clip)?;
-        let p = level(it_after)?;
+        let p = audio_param(it_after, lane)?;
         let (idx, kf) = p.keyframes.iter().enumerate().min_by_key(|(_, k)| (k.time.0 - mt.0).abs())?;
-        (idx, kf.time, kf_ref(it_after, "volume", "level", kf.time))
+        (idx, kf.time, kf_ref(it_after, eff, pid, kf.time))
     };
     if let Some(kr) = kr {
         select_kf(app, kr, false);
@@ -266,15 +372,27 @@ pub fn add_keyframe(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, cli
     Some((idx, kf_time))
 }
 
-/// Add a keyframe on `clip`'s Volume line at `at` and immediately begin dragging it so Cmd-drag,
-/// Pen-drag, and double-click-drag never shift the whole clip's flat volume instead of pulling the
-/// newly added keyframe.
+/// Add a keyframe on `clip`'s active audio line at `at` and immediately begin dragging it.
 pub fn add_and_drag_audio(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layout, clip: ClipId, at: Pos2) {
+    let lane = find(seq, layout, clip).map_or(AudioClipLane::Volume, |(_, it)| app.ui.timeline.audio_clip_lane(it));
     if let Some((idx, _)) = add_keyframe(app, seq, layout, clip, at.x) {
         ui.data_mut(|d| {
-            d.insert_temp(key_drag_id(), KeyDrag { clip, index: idx, grab: egui::Vec2::ZERO, begun: false });
+            d.insert_temp(key_drag_id(), KeyDrag { clip, lane, index: idx, grab: egui::Vec2::ZERO, begun: false });
         });
     }
+}
+
+fn pan_tip(ui: &egui::Ui, bal: f64) {
+    let text = if bal.abs() < 0.5 {
+        " Center".to_string()
+    } else if bal < 0.0 {
+        format!("{:>4.0} L", bal.abs())
+    } else {
+        format!("{:>4.0} R", bal)
+    };
+    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("tl-volume-tip"), egui::PopupAnchor::Pointer).show(|ui| {
+        ui.add(egui::Label::new(egui::RichText::new(text).font(Tokens::mono(12.0))).wrap_mode(egui::TextWrapMode::Extend));
+    });
 }
 
 fn run(app: &mut FilmcraftApp, acts: Vec<(&str, Value)>) {
@@ -297,6 +415,7 @@ fn tip(ui: &egui::Ui, db: f64) {
 #[derive(Clone, Copy)]
 struct KeyDrag {
     clip: ClipId,
+    lane: AudioClipLane,
     index: usize,
     grab: egui::Vec2,
     begun: bool,
@@ -305,6 +424,59 @@ struct KeyDrag {
 /// Single stable id for the in-flight audio keyframe drag; interaction runs above the clips.
 fn key_drag_id() -> egui::Id {
     egui::Id::unique("tl-volume-key-drag")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drag_active_audio_keyframe(
+    ui: &egui::Ui,
+    seq: &Sequence,
+    layout: &Layout,
+    h: KeyDrag,
+    p: Pos2,
+    rate: FrameRate,
+    acts: &mut Vec<(&str, Value)>,
+) -> (KeyDrag, Option<KeyframeRef>) {
+    let mut next = h;
+    let mut selected_after_move = None;
+    if let Some((r, it)) = find(seq, layout, h.clip)
+        && let Some(param) = audio_param(it, h.lane)
+        && let Some(cur_kf) = param.keyframes.get(h.index)
+    {
+        let (eff, pid, _) = audio_lane_spec(h.lane);
+        let b = body(layout, r, it);
+        let q = p - h.grab;
+        let fd = rate.frame_duration();
+        let now = timeline_time(it, cur_kf.time);
+        let (mut lo, mut hi) = (it.start, Tick(it.end().0.saturating_sub(fd.0)));
+        for j in [h.index.checked_sub(1), h.index.checked_add(1)].into_iter().flatten() {
+            if let Some(other) = param.keyframes.get(j) {
+                let n = timeline_time(it, other.time);
+                if n < now {
+                    lo = lo.max(Tick(n.0.saturating_add(fd.0)));
+                } else {
+                    hi = hi.min(Tick(n.0.saturating_sub(fd.0)));
+                }
+            }
+        }
+        let t = if lo <= hi { rate.snap_nearest(t_at(it, b, q.x)).max(lo).min(hi) } else { now };
+        let val = audio_val_from_y(b, h.lane, q.y);
+        let cur_val = cur_kf.value.as_f64().unwrap_or(0.0);
+        let to = it.moving_source_time_at(t);
+        if to != cur_kf.time || (val - cur_val).abs() > 1e-3 {
+            acts.push((
+                "effects.moveKeyframe",
+                json!({"clip": h.clip.0, "effect": eff, "param": pid, "mediaTime": cur_kf.time.0, "to": to.0, "value": val, "merge": true, "begin": !h.begun}),
+            ));
+            next = KeyDrag { begun: true, ..h };
+            selected_after_move = kf_ref(it, eff, pid, to);
+        }
+        match h.lane {
+            AudioClipLane::Volume => tip(ui, val),
+            AudioClipLane::Panner => pan_tip(ui, val),
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
+    }
+    (next, selected_after_move)
 }
 
 /// The keyframes on the lines of the audio clips in view: drag one in time and level, right-click
@@ -336,46 +508,10 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
     // Update an active audio keyframe drag first (supports add-and-drag immediately on the same gesture).
     if let (Some(h), Some(p)) = (held, pointer)
         && primary_down
-        && let Some((r, it)) = find(seq, layout, h.clip)
-        && let Some(param) = level(it)
-        && let Some(cur_kf) = param.keyframes.get(h.index)
     {
-        let b = body(layout, r, it);
-        let q = p - h.grab;
-        let fd = rate.frame_duration();
-        let now = timeline_time(it, cur_kf.time);
-        let (mut lo, mut hi) = (it.start, Tick(it.end().0.saturating_sub(fd.0)));
-        for j in [h.index.checked_sub(1), h.index.checked_add(1)].into_iter().flatten() {
-            if let Some(other) = param.keyframes.get(j) {
-                let n = timeline_time(it, other.time);
-                if n < now {
-                    lo = lo.max(Tick(n.0.saturating_add(fd.0)));
-                } else {
-                    hi = hi.min(Tick(n.0.saturating_sub(fd.0)));
-                }
-            }
-        }
-        let t = if lo <= hi { rate.snap_nearest(t_at(it, b, q.x)).max(lo).min(hi) } else { now };
-        let db = pos_to_db((band(b).max.y - q.y) / band(b).height().max(1.0));
-        let cur_db = cur_kf.value.as_f64().unwrap_or(0.0);
-        let to = it.moving_source_time_at(t);
-        if to != cur_kf.time || (db - cur_db).abs() > 1e-3 {
-            let params = json!({
-                "clip": h.clip.0,
-                "effect": "volume",
-                "param": "level",
-                "mediaTime": cur_kf.time.0,
-                "to": to.0,
-                "value": db,
-                "merge": true,
-                "begin": !h.begun,
-            });
-            acts.push(("effects.moveKeyframe", params));
-            next = Some(KeyDrag { begun: true, ..h });
-            selected_after_move = kf_ref(it, "volume", "level", to);
-        }
-        tip(ui, db);
-        ui.ctx().set_cursor_icon(CursorIcon::Move);
+        let (updated, sel) = drag_active_audio_keyframe(ui, seq, layout, h, p, rate, &mut acts);
+        next = Some(updated);
+        selected_after_move = sel;
     }
 
     for r in layout.rows.iter().filter(|r| r.kind == TrackKind::Audio && !r.lane) {
@@ -390,25 +526,29 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
             if vis.width() <= 0.0 || band(body).height() < 6.0 {
                 continue;
             }
+            let lane = app.ui.timeline.audio_clip_lane(it);
+            let (eff, pid, auto_kind) = audio_lane_spec(lane);
             // a point on the line for agents, away from the trim zones at the edges
             let edge = EDGE_PX.min(body.width() / 3.0);
             let (x0, x1) = (vis.min.x.max(body.min.x + edge), vis.max.x.min(body.max.x - edge));
             if x1 > x0 {
                 let xm = (x0 + x1) / 2.0;
-                let c = pos2(xm, y_of(body, level_at(it, t_at(it, body, xm))));
-                app.auto.add(&format!("timeline.clip.{}.volume", it.id.0), Rect::from_center_size(c, vec2(12.0, 8.0)), "Volume");
+                let c = pos2(xm, audio_y_of(body, lane, audio_val_at(it, lane, t_at(it, body, xm))));
+                let auto_label = if lane == AudioClipLane::Panner { "Panner" } else { "Volume" };
+                app.auto.add(&format!("timeline.clip.{}.{auto_kind}", it.id.0), Rect::from_center_size(c, vec2(12.0, 8.0)), auto_label);
             }
-            let ks = keys(it, body);
+            let ks = audio_keys(it, body, lane);
             let mut hovered_any_kf = false;
             for (i, &(time, c)) in ks.iter().enumerate() {
                 if !vis.expand2(vec2(5.0, 0.0)).contains(c) {
                     continue;
                 }
                 let kr = Rect::from_center_size(c, vec2(11.0, 11.0));
-                let resp = ui.interact(kr, egui::Id::unique(("tl-volume-kf", it.id.0, i)), Sense::click_and_drag());
-                app.auto.add(&format!("timeline.clip.{}.volume.kf.{i}", it.id.0), kr, "Volume keyframe");
-                let mine = next.filter(|h| h.clip == it.id && h.index == i);
-                let sel_ref = kf_ref(it, "volume", "level", time);
+                let resp = ui.interact(kr, egui::Id::unique(("tl-audio-kf", it.id.0, eff, i)), Sense::click_and_drag());
+                let kf_label = if lane == AudioClipLane::Panner { "Panner keyframe" } else { "Volume keyframe" };
+                app.auto.add(&format!("timeline.clip.{}.{auto_kind}.kf.{i}", it.id.0), kr, kf_label);
+                let mine = next.filter(|h| h.clip == it.id && h.lane == lane && h.index == i);
+                let sel_ref = kf_ref(it, eff, pid, time);
                 let is_sel = sel_ref.as_ref().is_some_and(|sr| is_kf_selected(app, sr));
                 if resp.hovered() {
                     hovered_any_kf = true;
@@ -433,18 +573,18 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                     if let Some(sr) = sel_ref {
                         select_kf(app, sr, false);
                     }
-                    next = Some(KeyDrag { clip: it.id, index: i, grab: p - c, begun: false });
+                    next = Some(KeyDrag { clip: it.id, lane, index: i, grab: p - c, begun: false });
                 }
                 resp.context_menu(|ui| {
                     let b = ui.button(tl!("Delete"));
-                    app.auto.add(&format!("timeline.clip.{}.volume.kf.{i}.delete", it.id.0), b.rect, "Delete");
+                    app.auto.add(&format!("timeline.clip.{}.{auto_kind}.kf.{i}.delete", it.id.0), b.rect, "Delete");
                     if b.clicked() {
-                        acts.push(("effects.deleteKeyframe", json!({"clip": it.id.0, "effect": "volume", "param": "level", "mediaTime": time.0})));
+                        acts.push(("effects.deleteKeyframe", json!({"clip": it.id.0, "effect": eff, "param": pid, "mediaTime": time.0})));
                         ui.close();
                     }
                 });
             }
-            // Hover ghost diamond on the volume curve when not over an existing keyframe
+            // Hover ghost diamond on the active audio curve when not over an existing keyframe
             if next.is_none()
                 && !hovered_any_kf
                 && let Some(hp) = hover_pos
@@ -452,11 +592,11 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 && hp.x <= x1
                 && vis.contains(hp)
             {
-                let line_y = y_of(body, level_at(it, t_at(it, body, hp.x)));
+                let line_y = audio_y_of(body, lane, audio_val_at(it, lane, t_at(it, body, hp.x)));
                 if (hp.y - line_y).abs() <= LINE_HIT_PX {
                     let snapped = rate.snap_nearest(t_at(it, body, hp.x)).clamp(it.start, last_playable_frame(it, rate));
                     let gx = x_of(it, body, snapped);
-                    let gy = y_of(body, level_at(it, snapped));
+                    let gy = audio_y_of(body, lane, audio_val_at(it, lane, snapped));
                     paint_ghost_diamond(&ui.painter().with_clip_rect(vis.expand(6.0)), pos2(gx, gy));
                 }
             }
