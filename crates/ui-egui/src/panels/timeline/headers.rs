@@ -161,12 +161,14 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
         }
         // 4. upper line icons
         header_line_buttons(app, ui, seq, r, tr, visible, hrect, &label, t, &mut actions, &mut vo_action);
-        // 5. name on the lower line (or inline when short)
+        // 5. name on the lower line (or inline when short) + compact clip keyframe nav (< ◆ >)
         if hrect.height() >= 40.0 {
             p.text(pos2(hrect.min.x + 94.0, hrect.min.y + 34.0), Align2::LEFT_CENTER, &tr.name, Tokens::ui(11.0), t.text_dim);
+            header_clip_keyframe_controls(app, ui, seq, r, tr, visible, hrect, &label, t);
         }
         // resize this track's height by dragging its outer line: the top edge for a video track
         // (video stacks upward from the divider) or the bottom edge for an audio track.
+        // Holding Shift scales all tracks together while preserving custom relative heights.
         let header_column = Rect::from_min_max(pos2(hrect.min.x, clip_rect.min.y), pos2(hrect.max.x, clip_rect.max.y));
         let top_video = r.kind == TrackKind::Video && r.index + 1 == seq.video_tracks.len();
         let edge = if r.kind == TrackKind::Video {
@@ -185,12 +187,17 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
             }
             if eresp.dragged() {
                 let d = eresp.drag_delta().y * if r.kind == TrackKind::Video { -1.0 } else { 1.0 };
-                let cur = app.ui.timeline.track_height(r.track, r.kind);
-                app.ui.timeline.set_track_height(r.track, (cur + d).clamp(22.0, 220.0));
+                if ui.input(|i| i.modifiers.shift) {
+                    super::scrollbars::scale_all_tracks_by(app, d);
+                } else {
+                    let cur = app.ui.timeline.track_height(r.track, r.kind);
+                    app.ui.timeline.set_track_height(r.track, (cur + d).clamp(22.0, 220.0));
+                }
             }
         }
+        let body_max_x = if hrect.height() >= 40.0 { (hrect.max.x - 84.0).max(hrect.min.x + 92.0) } else { hrect.max.x };
         let resp = ui.interact(
-            Rect::from_min_max(pos2(hrect.min.x + 90.0, hrect.min.y + 26.0), hrect.max).intersect(visible),
+            Rect::from_min_max(pos2(hrect.min.x + 90.0, hrect.min.y + 26.0), pos2(body_max_x, hrect.max.y)).intersect(visible),
             ui.make_persistent_id(("hdr", r.track.0)),
             Sense::click(),
         );
@@ -210,6 +217,118 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
     if let Some(a) = vo_action {
         crate::panels::voiceover::run(app, &ui.ctx().clone(), a);
     }
+}
+
+/// Compact lower-row clip keyframe controls on a track header: Video lane cycle pill (`Op`/`Spd`/`—`)
+/// plus `◀ ◆ ▶` prev / add-or-toggle at playhead / next keyframe buttons for the selected or playhead clip.
+#[allow(clippy::too_many_arguments)]
+fn header_clip_keyframe_controls(
+    app: &mut FilmcraftApp,
+    ui: &mut egui::Ui,
+    seq: &Sequence,
+    r: &Row,
+    tr: &filmcraft_project::Track,
+    visible: Rect,
+    hrect: Rect,
+    label: &str,
+    t: &Tokens,
+) {
+    use crate::state::VideoClipLane;
+
+    let cy = hrect.min.y + 34.0;
+    if cy + 7.0 > visible.max.y || cy - 7.0 < visible.min.y {
+        return;
+    }
+    let ph = app.session.playhead();
+    let target_clip = tr.items.iter().find(|it| app.session.state.selection.contains(&it.id)).or_else(|| tr.item_at(ph)).or_else(|| tr.items.first());
+    let clip_id = target_clip.map(|it| it.id);
+
+    let (eff, param) = if r.kind == TrackKind::Audio {
+        ("volume", "level")
+    } else {
+        let lane = target_clip.map_or(VideoClipLane::None, |it| app.ui.timeline.video_clip_lane(it));
+        match lane {
+            VideoClipLane::Speed => ("time_remap", "speed"),
+            VideoClipLane::Opacity | VideoClipLane::None => ("opacity", "opacity"),
+        }
+    };
+
+    let mut rx = hrect.max.x - 6.0;
+    let btn_w = 14.0;
+    let btn_h = 14.0;
+    let amber = Color32::from_rgb(0xfb, 0xbf, 0x24);
+
+    // ▶ Next keyframe
+    let next_r = Rect::from_min_size(pos2(rx - btn_w, cy - btn_h * 0.5), vec2(btn_w, btn_h));
+    app.auto.add(&format!("timeline.track.{label}.kfNext"), next_r, "Next keyframe");
+    let nresp = ui.interact(next_r.intersect(visible), ui.make_persistent_id(("kf-next", r.track.0)), Sense::click()).on_hover_text("Next keyframe");
+    ui.painter().rect_filled(next_r, 2.0, if nresp.hovered() { t.hover } else { t.separator });
+    ui.painter().text(next_r.center(), Align2::CENTER_CENTER, "▶", Tokens::ui(8.5), if clip_id.is_some() { t.text } else { t.text_dim });
+    if nresp.clicked()
+        && let Some(cid) = clip_id
+    {
+        crate::panels::timeline_volume::step_track_clip_keyframe(app, cid, eff, param, 1);
+    }
+    rx -= btn_w + 2.0;
+
+    // ◆ Toggle / Add keyframe at playhead
+    let add_r = Rect::from_min_size(pos2(rx - btn_w, cy - btn_h * 0.5), vec2(btn_w, btn_h));
+    app.auto.add(&format!("timeline.track.{label}.kfToggle"), add_r, "Add or remove keyframe at playhead");
+    let aresp =
+        ui.interact(add_r.intersect(visible), ui.make_persistent_id(("kf-add", r.track.0)), Sense::click()).on_hover_text("Add or remove keyframe at playhead");
+    ui.painter().rect_filled(add_r, 2.0, if aresp.hovered() { t.hover } else { t.separator });
+    ui.painter().text(add_r.center(), Align2::CENTER_CENTER, "◆", Tokens::ui(9.5), if clip_id.is_some() { amber } else { t.text_dim });
+    if aresp.clicked()
+        && let Some(cid) = clip_id
+    {
+        if r.kind == TrackKind::Video && target_clip.is_some_and(|it| app.ui.timeline.video_clip_lane(it) == VideoClipLane::None) {
+            app.ui.timeline.video_clip_lanes.insert(cid.0, VideoClipLane::Opacity);
+        }
+        crate::panels::timeline_volume::toggle_keyframe_at_playhead(app, cid, eff, param);
+    }
+    rx -= btn_w + 2.0;
+
+    // ◀ Previous keyframe
+    let prev_r = Rect::from_min_size(pos2(rx - btn_w, cy - btn_h * 0.5), vec2(btn_w, btn_h));
+    app.auto.add(&format!("timeline.track.{label}.kfPrev"), prev_r, "Previous keyframe");
+    let presp = ui.interact(prev_r.intersect(visible), ui.make_persistent_id(("kf-prev", r.track.0)), Sense::click()).on_hover_text("Previous keyframe");
+    ui.painter().rect_filled(prev_r, 2.0, if presp.hovered() { t.hover } else { t.separator });
+    ui.painter().text(prev_r.center(), Align2::CENTER_CENTER, "◀", Tokens::ui(8.5), if clip_id.is_some() { t.text } else { t.text_dim });
+    if presp.clicked()
+        && let Some(cid) = clip_id
+    {
+        crate::panels::timeline_volume::step_track_clip_keyframe(app, cid, eff, param, -1);
+    }
+    rx -= btn_w + 4.0;
+
+    // Video clip keyframe lane pill (cycles Off -> Opacity -> Speed)
+    if r.kind == TrackKind::Video {
+        let lane = target_clip.map_or(VideoClipLane::None, |it| app.ui.timeline.video_clip_lane(it));
+        let (txt, col) = match lane {
+            VideoClipLane::None => ("—", t.text_dim),
+            VideoClipLane::Opacity => ("Op", t.text),
+            VideoClipLane::Speed => ("Spd", amber),
+        };
+        let pill_w = 24.0;
+        let pill_r = Rect::from_min_size(pos2(rx - pill_w, cy - btn_h * 0.5), vec2(pill_w, btn_h));
+        app.auto.add(&format!("timeline.track.{label}.clipLane"), pill_r, "Cycle clip keyframe lane");
+        let lresp = ui
+            .interact(pill_r.intersect(visible), ui.make_persistent_id(("kf-lane", r.track.0)), Sense::click())
+            .on_hover_text("Show clip keyframe line (Opacity / Speed / Off)");
+        ui.painter().rect_filled(pill_r, 2.0, if lresp.hovered() { t.hover } else { t.separator });
+        ui.painter().text(pill_r.center(), Align2::CENTER_CENTER, txt, Tokens::ui(9.0), col);
+        if lresp.clicked() {
+            let next_lane = match lane {
+                VideoClipLane::None => VideoClipLane::Opacity,
+                VideoClipLane::Opacity => VideoClipLane::Speed,
+                VideoClipLane::Speed => VideoClipLane::None,
+            };
+            if let Some(cid) = clip_id {
+                app.ui.timeline.video_clip_lanes.insert(cid.0, next_lane);
+            }
+        }
+    }
+    let _ = seq;
 }
 
 /// A track header's upper line: sync-lock, then output enable for a video track, or mute,

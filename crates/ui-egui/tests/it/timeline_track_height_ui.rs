@@ -230,3 +230,67 @@ fn dragging_a_line_resizes_only_the_track_it_belongs_to() {
     assert!(am.iter().all(|&h| h < 40.0), "all audio tracks minimized: {am:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn footer_slider_and_shift_drag_resize_all_tracks_together() {
+    let mut d = Driver::demo();
+    d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {"video": 1, "audio": 1}}));
+    d.frames(3);
+
+    // 1. Plain drag resizes ONLY V1; V2 and audio tracks stay untouched.
+    let (v0, a0) = d.track_heights();
+    d.drag("timeline.track.V1.resize", 0.5, -20.0);
+    let (v1, a1) = d.track_heights();
+    assert!(v1[0] > v0[0] + 10.0, "plain drag grew V1: {} -> {}", v0[0], v1[0]);
+    assert_eq!(v1[1], v0[1], "V2 unchanged on plain drag");
+    assert_eq!(a1, a0, "audio tracks unchanged on plain drag");
+
+    // 2. Shift+Drag on V1's resize edge scales ALL tracks together while keeping relative heights.
+    let edge = rect_of(&mut d, "timeline.track.V1.resize");
+    let from = edge.center();
+    let to = egui::pos2(from.x, from.y - 20.0);
+    let mods = egui::Modifiers::SHIFT;
+    d.harness.input_mut().events.push(egui::Event::ModifiersChanged(mods));
+    d.harness.input_mut().events.push(egui::Event::PointerMoved(from));
+    d.frames(1);
+    d.harness.input_mut().events.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+    d.frames(1);
+    for i in 1..=5 {
+        let f = i as f32 / 5.0;
+        d.harness.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(from.x, from.y + (to.y - from.y) * f)));
+        d.frames(1);
+    }
+    d.harness.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+    d.harness.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    d.frames(3);
+    let (v2, a2) = d.track_heights();
+    assert!(v2[0] > v1[0] + 8.0 && v2[1] > v1[1] + 8.0, "Shift+Drag grew all video tracks: {v1:?} -> {v2:?}");
+    assert!(a2[0] > a1[0] + 8.0 && a2[1] > a1[1] + 8.0, "Shift+Drag grew all audio tracks: {a1:?} -> {a2:?}");
+
+    // 3. Footer + / − buttons step all tracks together.
+    let plus = rect_of(&mut d, "timeline.trackHeight.plus");
+    d.ok("ui.click", json!({"x": plus.center().x, "y": plus.center().y}));
+    d.frames(2);
+    let (v3, a3) = d.track_heights();
+    assert!(v3[0] > v2[0] + 5.0 && a3[0] > a2[0] + 5.0, "footer + grew all tracks");
+
+    let minus = rect_of(&mut d, "timeline.trackHeight.minus");
+    d.ok("ui.click", json!({"x": minus.center().x, "y": minus.center().y}));
+    d.frames(2);
+    let (v4, a4) = d.track_heights();
+    assert!((v4[0] - v2[0]).abs() < 1.0 && (a4[0] - a2[0]).abs() < 1.0, "footer − reversed footer +");
+
+    // 4. Footer Equalize clears per-track overrides so every track matches uniformly.
+    let eq = rect_of(&mut d, "timeline.trackHeight.equalize");
+    d.ok("ui.click", json!({"x": eq.center().x, "y": eq.center().y}));
+    d.frames(2);
+    let (veq, aeq) = d.track_heights();
+    assert!((veq[0] - veq[1]).abs() < 0.5 && (veq[0] - aeq[0]).abs() < 0.5, "Equalize unified all tracks: {veq:?} / {aeq:?}");
+
+    // 5. Footer slider smoothly resizes all tracks.
+    let slider = rect_of(&mut d, "timeline.trackHeight.slider");
+    d.ok("ui.click", json!({"x": slider.min.x + slider.width() * 0.8, "y": slider.center().y}));
+    d.frames(2);
+    let (vs, as_) = d.track_heights();
+    assert!(vs[0] > 100.0 && as_[0] > 100.0 && (vs[0] - vs[1]).abs() < 0.5, "footer slider resized all tracks together: {vs:?} / {as_:?}");
+}

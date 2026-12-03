@@ -568,6 +568,10 @@ pub struct UiState {
     /// Effect Controls: the selected keyframes, highlighted in the keyframe lane (a click selects one).
     #[serde(default)]
     pub keyframe_selection: Vec<KeyframeRef>,
+    /// True while a keyframe was selected/added directly on the Timeline so Left/Right step
+    /// through keyframes and Delete/Backspace removes the selected keyframe rather than the clip.
+    #[serde(skip)]
+    pub timeline_keyframe_focus: bool,
     /// Essential Sound sub-tab: "Edit" or "Browse".
     #[serde(default)]
     pub essential_sound_tab: String,
@@ -1107,6 +1111,7 @@ impl Default for UiState {
             failed_link: None,
             eyedropper: None,
             keyframe_selection: Vec::new(),
+            timeline_keyframe_focus: false,
             essential_sound_tab: "Edit".into(),
             tts: Default::default(),
             export: Default::default(),

@@ -54,7 +54,7 @@ pub use layout::{Layout, Row, max_scroll, min_pps, scroll_to_reveal, timeline_ex
 pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 use ruler::draw_top;
 pub use ruler::ruler_steps;
-use scrollbars::{vertical_scrollbar, zoom_scrollbar};
+use scrollbars::{all_tracks_height_bar, vertical_scrollbar, zoom_scrollbar};
 pub use snap::{hit_json, locate};
 pub(super) use snap::{snap, snap_caption};
 pub(crate) use waveforms::request_peaks;
@@ -95,6 +95,8 @@ pub struct TlState {
     pub pressed: Option<Pressed>,
     /// A drag or press aborted with Escape; ignores release until the button comes up (#580).
     pub cancelled: bool,
+    /// Last press on an on-clip Volume/Video keyframe line, for double-click + drag add-and-pull.
+    pub(super) last_line_press: Option<(ClipId, Option<crate::state::VideoClipLane>, Pos2, f64)>,
     /// Last layout (for hit-testing from the control channel).
     pub layout: Option<Layout>,
     /// Snap indicator x (screen) this frame.
@@ -149,6 +151,9 @@ pub struct Pressed {
     /// The vertical scrolls when the button went down (a wheel turn before the drag starts must not move a box's corner).
     pub v_scroll: f32,
     pub a_scroll: f32,
+    /// True when this press is the second tap of a quick double-tap on a clip keyframe line
+    /// (enables double-click + drag to drop a keyframe and pull it immediately).
+    pub double_tap: bool,
 }
 
 /// Where a box selection began, in Timeline content coordinates: the time under the pointer, and
@@ -514,7 +519,8 @@ fn show_inner(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: crate
         }
     }
 
-    // ---- scroll bars
+    // ---- scroll bars & all-tracks height footer slider
+    all_tracks_height_bar(app, ui, Rect::from_min_max(pos2(rect.min.x + 4.0, rect.max.y - SCROLLBAR_H + 1.0), pos2(content.min.x - 4.0, rect.max.y - 1.0)), &t);
     zoom_scrollbar(
         app,
         ui,
