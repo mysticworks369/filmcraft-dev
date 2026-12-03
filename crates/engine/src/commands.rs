@@ -4747,6 +4747,87 @@ fn cut_range(q: &filmcraft_project::Sequence, tracks: &[TrackId], range: TimeRan
     Some((clips, markers))
 }
 
+/// Maximum tracks of one kind allowed in a sequence (matches `file.newSequence` / `sequence.addTracks`).
+pub(crate) const MAX_SEQUENCE_TRACKS: usize = 256;
+
+/// Resolve destination track index for each copied `(kind, src_ti, item)`:
+/// - Anchors video and audio independently to the lowest targeted track of that kind and preserves
+///   relative track spacing (`anchor + (src_ti - min_src)`).
+/// - Keeps exact source track indexes when every track of that kind is targeted.
+/// - Falls back to the prior policy (`src_ti.min(len - 1)`) when no track of that kind is targeted.
+/// - Validates track limits (`MAX_SEQUENCE_TRACKS`) and locks before any mutation.
+pub(crate) fn plan_paste_tracks(
+    q: &filmcraft_project::Sequence,
+    targeted: &[TrackId],
+    items: &[(TrackKind, usize, filmcraft_project::TrackItem)],
+    anchor_override: Option<(Option<usize>, Option<usize>)>,
+) -> Result<Vec<Option<usize>>> {
+    let plan_kind = |kind: TrackKind, override_anchor: Option<usize>| -> Result<(Option<usize>, Option<usize>, bool)> {
+        let min_src = items.iter().filter(|(k, _, _)| *k == kind).map(|(_, ti, _)| *ti).min();
+        let Some(min_src) = min_src else {
+            return Ok((None, None, false));
+        };
+        let tracks = q.tracks(kind);
+        if let Some(anchor) = override_anchor {
+            return Ok((Some(min_src), Some(anchor), false));
+        }
+        let targeted_idx: Vec<usize> = tracks.iter().enumerate().filter(|(_, t)| targeted.contains(&t.id)).map(|(i, _)| i).collect();
+        if targeted_idx.is_empty() {
+            // No target: fall back to prior placement policy (keep source index clamped to last track).
+            Ok((Some(min_src), None, true))
+        } else if targeted_idx.len() == tracks.len() {
+            // All tracks targeted: keep source indexes.
+            Ok((Some(0), Some(0), false))
+        } else {
+            // Specific tracks targeted: anchor lowest source track to lowest targeted track.
+            Ok((Some(min_src), Some(targeted_idx[0]), false))
+        }
+    };
+    let (v_ov, a_ov) = anchor_override.unwrap_or((None, None));
+    let v_plan = plan_kind(TrackKind::Video, v_ov)?;
+    let a_plan = plan_kind(TrackKind::Audio, a_ov)?;
+    let mut dests = Vec::with_capacity(items.len());
+    for (kind, ti, _) in items {
+        let tracks = q.tracks(*kind);
+        let (min_src, anchor, fallback) = if *kind == TrackKind::Video { v_plan } else { a_plan };
+        let dest = if fallback {
+            if tracks.is_empty() { None } else { Some((*ti).min(tracks.len() - 1)) }
+        } else if let (Some(min_s), Some(anc)) = (min_src, anchor) {
+            let d = anc.checked_add(ti.saturating_sub(min_s)).ok_or_else(|| bad("edit.paste", "destination track index out of range"))?;
+            if d >= MAX_SEQUENCE_TRACKS {
+                return Err(bad("edit.paste", format!("paste exceeds maximum of {MAX_SEQUENCE_TRACKS} tracks")));
+            }
+            Some(d)
+        } else {
+            None
+        };
+        if let Some(d) = dest
+            && let Some(tr) = tracks.get(d)
+            && tr.locked
+        {
+            return Err(edit::EditError::Locked.into());
+        }
+        dests.push(dest);
+    }
+    Ok(dests)
+}
+
+/// Ensure `q` has at least `needed` tracks of `kind`, creating numbered tracks with `ctx`.
+pub(crate) fn ensure_tracks(q: &mut filmcraft_project::Sequence, kind: TrackKind, needed: usize, ctx: &mut edit::EditCtx) {
+    let (tracks, prefix, ch) = match kind {
+        TrackKind::Video => (&mut q.video_tracks, "Video", None),
+        TrackKind::Audio => (&mut q.audio_tracks, "Audio", Some(q.settings.audio_master)),
+    };
+    while tracks.len() < needed {
+        let n = tracks.len() + 1;
+        let mut t = filmcraft_project::Track::new(TrackId(ctx.alloc()), kind, format!("{prefix} {n}"));
+        if let Some(c) = ch {
+            t.channels = c;
+        }
+        tracks.push(t);
+    }
+}
+
 /// Paste the clipboard at the playhead (`insert` ripples later clips right instead of
 /// overwriting). Caption clipboards go to the caption track. Pasted clips get fresh ids, links
 /// and groups of their own, are selected, and the playhead moves to their end.
@@ -4756,18 +4837,28 @@ fn paste(s: &mut Session, insert: bool) -> Result<Value> {
     }
     let at = s.playhead();
     let clip = s.state.clipboard.clone();
+    let targeted = s.targeting().targeted;
     let markers = if s.state.copy_paste_sequence_markers { s.state.clipboard_markers.clone() } else { Vec::new() };
     let transitions = s.state.clipboard_transitions.clone();
+    // Validate every destination track lock and track limit before mutating the sequence or history.
+    let dests = {
+        let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
+        plan_paste_tracks(q, &targeted, &clip, None)?
+    };
     let end = s.edit_sequence(if insert { "Paste Insert" } else { "Paste" }, |q, ctx, st| {
+        let max_v = clip.iter().zip(&dests).filter(|((k, _, _), _)| *k == TrackKind::Video).filter_map(|(_, d)| *d).max().map(|d| d + 1).unwrap_or(0);
+        let max_a = clip.iter().zip(&dests).filter(|((k, _, _), _)| *k == TrackKind::Audio).filter_map(|(_, d)| *d).max().map(|d| d + 1).unwrap_or(0);
+        ensure_tracks(q, TrackKind::Video, max_v, ctx);
+        ensure_tracks(q, TrackKind::Audio, max_a, ctx);
         let mut placements = Vec::new();
         let mut links = std::collections::HashMap::new();
         // pasted clips get groups of their own, as their links: sharing the originals' group
         // would select (and so drag or delete) the originals with them
         let mut groups = std::collections::HashMap::new();
         let mut new_ids = std::collections::HashMap::new();
-        for (kind, ti, item) in clip {
-            let tracks = q.tracks(kind);
-            let Some(t) = tracks.get(ti).or(tracks.last()) else { continue };
+        for ((kind, _, item), dest) in clip.into_iter().zip(dests) {
+            let Some(ti) = dest else { continue };
+            let Some(t) = q.tracks(kind).get(ti) else { continue };
             let mut it = item.clone();
             it.id = ClipId(ctx.alloc());
             new_ids.insert(item.id, it.id);

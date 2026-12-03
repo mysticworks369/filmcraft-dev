@@ -1497,6 +1497,8 @@ mod par_tests;
 #[cfg(test)]
 mod paste_media_tests;
 #[cfg(test)]
+mod paste_target_tests;
+#[cfg(test)]
 mod place_items_tests;
 #[cfg(test)]
 mod presets_tests;

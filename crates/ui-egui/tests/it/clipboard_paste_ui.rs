@@ -309,3 +309,63 @@ fn ctrl_c_then_ctrl_v_pastes_clips_not_lingering_files() {
     d.ctrl_v_with_text();
     assert_eq!(d.clips().iter().filter(|c| c.0 == 'V' && c.3 == first.3).count(), n + 1);
 }
+
+/// Task 7: Copy two linked clips with an internal transition on V1/A1, target only V3/A2, and
+/// paste via Cmd+V at frame 90: copies land on V3/A2 with transition & link intact; one undo
+/// restores everything.
+#[test]
+fn targeted_paste_with_transition() {
+    let mut d = Driver::demo("targeted-paste-transition");
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    // Ensure at least 3 video and 3 audio tracks exist.
+    d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {"video": 2, "audio": 2}}));
+    let (v0, v1, cut_t) = {
+        let q = d.app().session.active_sequence().unwrap();
+        let a = &q.video_tracks[0].items[0];
+        let b = &q.video_tracks[0].items[1];
+        (a.id.0, b.id.0, a.end().0)
+    };
+    let rate = d.app().session.sequence_rate();
+    // Apply an internal transition on the cut between v0 and v1.
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"time": cut_t}}));
+    d.ok("engine.execute", json!({"command": "sequence.applyVideoTransition", "params": {"clip": v0, "effect": "cross_dissolve", "edge": "out"}}));
+    assert!(
+        d.app().session.active_sequence().unwrap().video_tracks[0].transitions.iter().any(|t| t.from.map(|c| c.0) == Some(v0) && t.to.map(|c| c.0) == Some(v1))
+    );
+
+    // Select both clips and copy.
+    d.ok("engine.execute", json!({"command": "timeline.select", "params": {"clips": [v0, v1]}}));
+    d.ok("ui.menu.invoke", json!({"id": "edit.copy"}));
+
+    // Target ONLY V3 and A2.
+    let targets: Vec<(u64, bool)> = {
+        let q = d.app().session.active_sequence().unwrap();
+        q.video_tracks.iter().enumerate().map(|(i, t)| (t.id.0, i == 2)).chain(q.audio_tracks.iter().enumerate().map(|(i, t)| (t.id.0, i == 1))).collect()
+    };
+    for (tid, on) in targets {
+        d.ok("engine.execute", json!({"command": "timeline.setTargeting", "params": {"track": tid, "targeted": on}}));
+    }
+
+    let before = d.app().session.project.clone();
+    d.ok("engine.execute", json!({"command": "playhead.set", "params": {"frame": 90}}));
+    d.ctrl_v_without_text(egui::Modifiers::COMMAND);
+    {
+        let q = d.app().session.active_sequence().unwrap();
+        q.check().unwrap();
+        assert_eq!(q.video_tracks[2].items.len(), 2, "copied clips land on V3");
+        assert_eq!(q.video_tracks[2].items[0].start, rate.tick_of(90), "first copy starts at frame 90");
+        let (p0, p1) = (q.video_tracks[2].items[0].id, q.video_tracks[2].items[1].id);
+        assert!(q.video_tracks[2].transitions.iter().any(|t| t.from == Some(p0) && t.to == Some(p1)), "internal transition follows clips onto V3");
+        let a_pasted: Vec<_> = q.audio_tracks[1]
+            .items
+            .iter()
+            .filter(|a| a.link.is_some() && (a.link == q.video_tracks[2].items[0].link || a.link == q.video_tracks[2].items[1].link))
+            .collect();
+        assert_eq!(a_pasted.len(), 2, "both linked audio copies land on A2");
+        assert_eq!(a_pasted[0].start, rate.tick_of(90), "first linked audio starts at frame 90");
+        assert_eq!(q.video_tracks[2].items[0].link, a_pasted[0].link, "link preserved");
+        assert_eq!(q.video_tracks[2].items[1].link, a_pasted[1].link, "second link preserved");
+    }
+    d.ok("ui.menu.invoke", json!({"id": "edit.undo"}));
+    assert_eq!(*d.app().session.project, *before, "one undo restores targeted paste");
+}
