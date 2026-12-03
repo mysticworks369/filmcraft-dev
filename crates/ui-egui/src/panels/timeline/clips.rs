@@ -265,6 +265,13 @@ pub(super) fn draw_clip(
     if (it.speed - 1.0).abs() > 1e-6 || it.reverse {
         let speed = format!("[{}%]", ((if it.reverse { -1.0 } else { 1.0 }) * it.speed * 100.0).round());
         label = if label.is_empty() { speed } else { format!("{label} {speed}") };
+    } else if it.has_time_remap() && it.frame_hold.is_none() {
+        let tag = if it.time_remap_param().is_some_and(filmcraft_project::Param::is_animated) {
+            "[Ramp]".to_string()
+        } else {
+            format!("[{}%]", (it.speed_at_media(it.source_in) * 100.0).round())
+        };
+        label = if label.is_empty() { tag } else { format!("{label} {tag}") };
     }
     if w > 24.0 && !label.is_empty() {
         clip_p.text(

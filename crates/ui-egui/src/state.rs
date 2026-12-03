@@ -215,12 +215,32 @@ pub struct TimelineView {
     /// (`volume`, `pan`, `mute`, `send.<i>.level`, `fx.<slot>.<param>`).
     #[serde(default)]
     pub track_lanes: std::collections::BTreeMap<u64, String>,
+    /// Video clips showing an on-clip keyframe lane (Clip Keyframes menu): clip id → lane.
+    #[serde(default)]
+    pub video_clip_lanes: std::collections::BTreeMap<u64, VideoClipLane>,
+}
+
+/// Which parameter curve is drawn and edited directly on a video clip in the Timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoClipLane {
+    #[default]
+    None,
+    Opacity,
+    Speed,
 }
 
 impl TimelineView {
     /// The zoom / scroll animation is still running (element rects are moving).
     pub fn animating(&self) -> bool {
         self.pps != self.target_pps || self.scroll != self.target_scroll
+    }
+
+    /// Effective on-clip keyframe lane for a video clip. Frozen clips never expose an inert
+    /// Speed curve; clips with an active speed ramp automatically show `Speed` unless switched.
+    pub fn video_clip_lane(&self, it: &filmcraft_project::TrackItem) -> VideoClipLane {
+        let lane = self.video_clip_lanes.get(&it.id.0).copied().unwrap_or_else(|| if it.has_time_remap() { VideoClipLane::Speed } else { VideoClipLane::None });
+        if lane == VideoClipLane::Speed && it.frame_hold.is_some() { VideoClipLane::None } else { lane }
     }
 }
 
@@ -247,6 +267,7 @@ impl Default for TimelineView {
             seen_playhead: None,
             fit_empty: None,
             track_lanes: Default::default(),
+            video_clip_lanes: Default::default(),
         }
     }
 }

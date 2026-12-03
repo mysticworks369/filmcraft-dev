@@ -55,7 +55,7 @@ pub(crate) const CLIP_MENU: &[&[(&str, &str)]] = &[
     ],
     &[("Label", "edit.label")],
     &[("Add Marker", "markers.add")],
-    &[("Speed/Duration…", "clip.speedDuration"), ("Scene Edit Detection…", "clip.sceneEditDetection")],
+    &[("Speed/Duration…", "clip.speedDuration"), ("Clip Keyframes", "clip.showKeyframes"), ("Scene Edit Detection…", "clip.sceneEditDetection")],
     &[
         ("Frame Hold Options…", "clip.frameHoldOptions"),
         ("Add Frame Hold", "clip.frameHold"),
@@ -301,4 +301,31 @@ pub(super) fn multicam_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, picked: &
         }
         ui.close();
     }
+}
+
+/// The clip menu's Clip Keyframes submenu for video clips: None, Opacity, or Time Remapping ▸ Speed.
+pub(super) fn clip_keyframes_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, picked: &[&TrackItem]) {
+    let video_clips: Vec<&TrackItem> = picked.iter().copied().filter(|it| seq.video_tracks.iter().any(|t| t.item(it.id).is_some())).collect();
+    let current = video_clips.first().map(|it| app.ui.timeline.video_clip_lane(it));
+    let any_unfrozen = video_clips.iter().any(|it| it.frame_hold.is_none());
+    ui.add_enabled_ui(!video_clips.is_empty(), |ui| {
+        let r = ui.menu_button(tl!("Clip Keyframes"), |ui| {
+            let mut pick_lane = |ui: &mut egui::Ui, id: &str, label: &str, lane: crate::state::VideoClipLane, enabled: bool| {
+                let text = if current == Some(lane) { format!("✓ {label}") } else { label.to_string() };
+                let btn = ui.add_enabled(enabled, egui::Button::new(text));
+                app.auto.add(&format!("timeline.clipMenu.clipKeyframes.{id}"), btn.rect, label);
+                if btn.clicked() {
+                    for it in &video_clips {
+                        app.ui.timeline.video_clip_lanes.insert(it.id.0, lane);
+                    }
+                    ui.close();
+                }
+            };
+            pick_lane(ui, "none", tl!("None"), crate::state::VideoClipLane::None, true);
+            pick_lane(ui, "opacity", tl!("Opacity"), crate::state::VideoClipLane::Opacity, true);
+            let speed_label = format!("{}: {}", tl!("Time Remapping"), tl!("Speed"));
+            pick_lane(ui, "speed", &speed_label, crate::state::VideoClipLane::Speed, any_unfrozen);
+        });
+        app.auto.add("timeline.clipMenu.clip.showKeyframes", r.response.rect, tl!("Clip Keyframes"));
+    });
 }

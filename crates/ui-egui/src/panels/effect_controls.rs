@@ -37,8 +37,7 @@ const PROPS_VALUE_R: f32 = PROPS_NAV_X + NAV_STEP + 12.0;
 
 /// Timeline time at which the clip shows media time `m` (where a keyframe sits in the sequence).
 fn timeline_time_of(it: &TrackItem, m: Tick) -> Tick {
-    let offset = if it.reverse { it.source_out() - m - Tick(1) } else { m - it.source_in };
-    it.start + Tick((offset.0 as f64 / it.speed.abs().max(1e-6)).round() as i64)
+    it.timeline_time_of(m)
 }
 
 // The press frame can include movement before the button went down. Start from the press
@@ -287,9 +286,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             // Premiere lists the fixed effects (Motion, Opacity, Time Remapping / Volume…) first.
             let mut order: Vec<usize> = (0..it.effects.len()).collect();
             order.sort_by_key(|i| !it.effects[*i].def().is_some_and(|d| d.intrinsic));
+            let has_video = clips.iter().any(|(_, _, k)| *k == TrackKind::Video);
             let mut after_fixed = false;
             for idx in order {
                 let e = &it.effects[idx];
+                // Linked camera audio carries a mirrored `time_remap` effect; show it once under Video.
+                if *kind == TrackKind::Audio && has_video && e.effect == "time_remap" {
+                    continue;
+                }
                 let Some(def) = e.def() else { continue };
                 // the first effect added from the library after the fixed ones gets a line on top
                 // (#2328); drawn on its edge, so no row moves
@@ -1448,9 +1452,8 @@ pub(crate) fn graph_rows(
     let (vr, _) = ui.allocate_exact_size(vec2(body.width(), 110.0), Sense::hover());
     let (velr, _) = ui.allocate_exact_size(vec2(body.width(), 64.0), Sense::hover());
     row_line(ui, velr, lane, &t);
-    let speed = it.speed.abs().max(1e-6);
     let dur = it.duration.0.max(1) as f64;
-    let to_media = |f: f64| it.source_in + Tick((f * dur * speed) as i64);
+    let to_media = |f: f64| it.effect_time_at(it.start + Tick((f * dur).round() as i64));
     let x_of = |f: f32| lane.min.x + f * lane.width();
     // samples: one row of curve values per sample (a point's NaN "auto" coordinate is skipped)
     let n = (lane.width() / 2.0).max(8.0) as usize;
@@ -1559,7 +1562,7 @@ pub(crate) fn graph_rows(
         p.add(egui::Shape::line(line, Stroke::new(1.5, curve_color(c))));
     }
     // velocity (units per second, derivative of the sampled value; a point's speed along its path)
-    let secs = (dur * speed / filmcraft_time::TICKS_PER_SECOND as f64 / n as f64).max(1e-9);
+    let secs = (dur / filmcraft_time::TICKS_PER_SECOND as f64 / n as f64).max(1e-9);
     let vel: Vec<f64> = vals
         .windows(2)
         .map(|w| {
@@ -1604,9 +1607,8 @@ fn draw_graph_keyframes(
     actions: &mut Vec<(String, Value)>,
 ) {
     let t = app.tokens;
-    let speed = it.speed.abs().max(1e-6);
     let dur = it.duration.0.max(1) as f64;
-    let to_f = |m: Tick| ((m - it.source_in).0 as f64 / speed / dur) as f32;
+    let to_f = |m: Tick| ((it.timeline_time_of(m) - it.start).0 as f64 / dur) as f32;
     let x_of = |f: f32| lane.min.x + f * lane.width();
     let y_of = |v: f64| area.max.y - ((v - lo) / (hi - lo)) as f32 * area.height();
     let v_of = |y: f32| lo + ((area.max.y - y) / area.height()) as f64 * (hi - lo);

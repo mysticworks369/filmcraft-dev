@@ -10,8 +10,9 @@
 
 use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use filmcraft_project::mixer::{FADER_MAX_DB, FADER_MIN_DB};
-use filmcraft_project::{ClipId, Param, Sequence, TrackItem, TrackKind};
-use filmcraft_time::Tick;
+use filmcraft_project::time_remap::{MAX_SPEED_PCT, MIN_SPEED_PCT, clamp_speed_pct};
+use filmcraft_project::{ClipId, Interpolation, Param, Sequence, TrackItem, TrackKind};
+use filmcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
 use super::mixer::{db_to_pos, pos_to_db};
@@ -19,10 +20,13 @@ use super::timeline::{Layout, Row};
 use super::timeline_hit::EDGE_PX;
 use crate::FilmcraftApp;
 use crate::icons::{self, Icon};
-use crate::state::Tool;
+use crate::state::{TimelineView, Tool, VideoClipLane};
 use crate::theme::Tokens;
 
 const KEY_COL: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
+const SPEED_LINE_COL: Color32 = Color32::from_rgb(0xf0, 0xc0, 0x50);
+const SPEED_KEY_COL: Color32 = Color32::from_rgb(0xff, 0xd8, 0x70);
+const SPEED_TOP_PCT: f64 = 400.0;
 
 /// Where the line goes in a clip drawn at `body`: under the name, down to the bottom edge.
 fn band(body: Rect) -> Rect {
@@ -49,8 +53,7 @@ pub fn gain_at(it: &TrackItem, t: Tick) -> f32 {
 
 /// Timeline time of media time `m`, the inverse of [`TrackItem::moving_source_time_at`].
 fn timeline_time(it: &TrackItem, m: Tick) -> Tick {
-    let rel = if it.reverse { it.source_out().0.saturating_sub(1).saturating_sub(m.0) } else { m.0.saturating_sub(it.source_in.0) };
-    Tick(it.start.0.saturating_add((rel as f64 / it.speed.abs().max(1e-6)).round() as i64))
+    it.timeline_time_of(m)
 }
 
 fn x_of(it: &TrackItem, body: Rect, t: Tick) -> f32 {
@@ -99,14 +102,25 @@ pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
     }
 }
 
-/// A drag of a clip's Volume line, pressed at height `y` where the line was at `from` dB. `keys`
-/// are the keyframes on either side of that point, which move with it (none: the level is not
-/// animated). `last` is the level sent last: the first change starts the drag's undo step.
+/// Which on-clip keyframe line a [`LineDrag`] is editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Volume,
+    Speed,
+    Opacity,
+}
+
+/// A drag of a clip's keyframe line (Volume on audio; Speed or Opacity on video), pressed at
+/// height `y` where the line was at `from`. `keys` are the keyframes on either side of that point,
+/// which move with it (none: not animated). `last` is the value sent last: the first change starts
+/// the drag's undo step.
 #[derive(Clone, Debug)]
 pub struct LineDrag {
     clip: ClipId,
+    kind: DragKind,
     from: f64,
     y: f32,
+    band_h: f32,
     keys: [Option<(Tick, f64)>; 2],
     last: Option<f64>,
 }
@@ -140,36 +154,53 @@ pub fn on_line(seq: &Sequence, layout: &Layout, clip: ClipId, pos: Pos2) -> bool
 /// A press on `clip`'s line at `at` that became a drag.
 pub fn start(seq: &Sequence, layout: &Layout, clip: ClipId, at: Pos2) -> Option<LineDrag> {
     let (r, it) = find(seq, layout, clip)?;
-    let t = t_at(it, body(layout, r, it), at.x);
+    let b = body(layout, r, it);
+    let t = t_at(it, b, at.x);
     let m = it.source_time_at(t);
     let keys = level(it).filter(|p| p.is_animated()).map_or([None, None], |p| {
         let i = p.keyframes.partition_point(|k| k.time <= m);
         let kv = |j: Option<usize>| j.and_then(|j| p.keyframes.get(j)).map(|k| (k.time, k.value.as_f64().unwrap_or(0.0)));
         [kv(i.checked_sub(1)), kv(Some(i))]
     });
-    Some(LineDrag { clip, from: level_at(it, t), y: at.y, keys, last: None })
+    Some(LineDrag { clip, kind: DragKind::Volume, from: level_at(it, t), y: at.y, band_h: band(b).height().max(1.0), keys, last: None })
 }
 
-/// Follow the pointer, now at height `y`. The clip changes as the line moves, so it is heard.
+/// Follow the pointer, now at height `y`. The clip changes as the line moves.
 pub fn drag(app: &mut FilmcraftApp, ui: &egui::Ui, seq: &Sequence, layout: &Layout, mut d: LineDrag, y: f32) -> LineDrag {
     let Some((r, it)) = find(seq, layout, d.clip) else { return d };
-    let db = pos_to_db(db_to_pos(d.from) + (d.y - y) / band(body(layout, r, it)).height().max(1.0));
-    tip(ui, db);
-    if d.last == Some(db) {
+    let h = match d.kind {
+        DragKind::Volume => band(body(layout, r, it)).height().max(1.0),
+        DragKind::Speed | DragKind::Opacity => d.band_h.max(1.0),
+    };
+    let val = match d.kind {
+        DragKind::Volume => pos_to_db(db_to_pos(d.from) + (d.y - y) / h),
+        DragKind::Speed => pos_to_speed(speed_to_pos(d.from) + (d.y - y) / h),
+        DragKind::Opacity => ((d.from / 100.0 + ((d.y - y) / h) as f64).clamp(0.0, 1.0)) * 100.0,
+    };
+    match d.kind {
+        DragKind::Volume => tip(ui, val),
+        DragKind::Speed | DragKind::Opacity => percent_tip(ui, val),
+    }
+    if d.last == Some(val) {
         return d;
     }
     let begin = d.last.is_none();
+    let (effect, param, min_v, max_v) = match d.kind {
+        DragKind::Volume => ("volume", "level", FADER_MIN_DB, FADER_MAX_DB),
+        DragKind::Speed => ("time_remap", "speed", MIN_SPEED_PCT, MAX_SPEED_PCT),
+        DragKind::Opacity => ("opacity", "opacity", 0.0, 100.0),
+    };
     let mut acts = Vec::new();
     if d.keys.iter().all(Option::is_none) {
-        acts.push(("effects.setParam", json!({"clip": d.clip.0, "effect": "volume", "param": "level", "value": db, "merge": true, "begin": begin})));
+        acts.push(("effects.setParam", json!({"clip": d.clip.0, "effect": effect, "param": param, "value": val, "merge": true, "begin": begin})));
     }
     for (n, (m, v)) in d.keys.iter().flatten().enumerate() {
-        let v = (v + db - d.from).clamp(FADER_MIN_DB, FADER_MAX_DB);
-        let p = json!({"clip": d.clip.0, "effect": "volume", "param": "level", "mediaTime": m.0, "value": v, "merge": true, "begin": begin && n == 0});
+        let v = (v + val - d.from).clamp(min_v, max_v);
+        let p = json!({"clip": d.clip.0, "effect": effect, "param": param, "mediaTime": m.0, "value": v, "merge": true, "begin": begin && n == 0});
         acts.push(("effects.setKeyframe", p));
     }
     run(app, acts);
-    d.last = Some(db);
+    d.last = Some(val);
     d
 }
 
@@ -316,6 +347,375 @@ pub fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
             d.insert_temp(key_drag_id(), h);
         }),
         None => ui.data_mut(|d| d.remove::<KeyDrag>(key_drag_id())),
+    }
+    run(app, acts);
+}
+
+// ---------------------------------------------------------------------------------------------
+// On-clip video keyframe lanes (Time Remapping ▸ Speed, Opacity ▸ Opacity)
+// ---------------------------------------------------------------------------------------------
+
+fn speed_to_pos(pct: f64) -> f32 {
+    let p = clamp_speed_pct(pct);
+    if p <= 100.0 {
+        (0.5 * (p - MIN_SPEED_PCT) / (100.0 - MIN_SPEED_PCT)) as f32
+    } else {
+        (0.5 + 0.5 * ((p - 100.0) / (SPEED_TOP_PCT - 100.0)).clamp(0.0, 1.0)) as f32
+    }
+}
+
+fn pos_to_speed(pos: f32) -> f64 {
+    let p = pos.clamp(0.0, 1.0) as f64;
+    if p <= 0.5 { MIN_SPEED_PCT + (p / 0.5) * (100.0 - MIN_SPEED_PCT) } else { 100.0 + ((p - 0.5) / 0.5) * (SPEED_TOP_PCT - 100.0) }
+}
+
+fn percent_tip(ui: &egui::Ui, pct: f64) {
+    let text = format!("{pct:>6.1}%");
+    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("tl-video-lane-tip"), egui::PopupAnchor::Pointer).show(|ui| {
+        ui.add(egui::Label::new(egui::RichText::new(text).font(Tokens::mono(12.0))).wrap_mode(egui::TextWrapMode::Extend));
+    });
+}
+
+fn video_lane_spec(lane: VideoClipLane) -> Option<(&'static str, &'static str, &'static str)> {
+    match lane {
+        VideoClipLane::None => None,
+        VideoClipLane::Speed => Some(("time_remap", "speed", "speed")),
+        VideoClipLane::Opacity => Some(("opacity", "opacity", "opacity")),
+    }
+}
+
+fn video_param(it: &TrackItem, lane: VideoClipLane) -> Option<&Param> {
+    let (eff, pid, _) = video_lane_spec(lane)?;
+    it.effect(eff)?.param(pid)
+}
+
+fn video_val_at(it: &TrackItem, lane: VideoClipLane, t: Tick) -> f64 {
+    let Some(p) = video_param(it, lane) else {
+        return 100.0;
+    };
+    let mt = it.effect_time_at(t.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
+    let raw = p.f64_at(mt);
+    match lane {
+        VideoClipLane::Speed => clamp_speed_pct(raw),
+        VideoClipLane::Opacity => raw.clamp(0.0, 100.0),
+        VideoClipLane::None => 100.0,
+    }
+}
+
+fn video_y_of(body: Rect, lane: VideoClipLane, val: f64) -> f32 {
+    let b = band(body);
+    let pos = match lane {
+        VideoClipLane::Speed => speed_to_pos(val),
+        VideoClipLane::Opacity => (val.clamp(0.0, 100.0) / 100.0) as f32,
+        VideoClipLane::None => 0.5,
+    };
+    b.max.y - pos * b.height()
+}
+
+fn video_line(it: &TrackItem, body: Rect, lane: VideoClipLane, x0: f32, x1: f32) -> Vec<Pos2> {
+    let n = if video_param(it, lane).is_some_and(Param::is_animated) { (((x1 - x0) / 2.0).ceil() as usize).clamp(1, 4096) } else { 1 };
+    (0..=n)
+        .map(|i| {
+            let x = x0 + (x1 - x0) * i as f32 / n as f32;
+            pos2(x, video_y_of(body, lane, video_val_at(it, lane, t_at(it, body, x))))
+        })
+        .collect()
+}
+
+fn video_keys(it: &TrackItem, body: Rect, lane: VideoClipLane) -> Vec<(Tick, f64, Pos2, Interpolation)> {
+    let Some(p) = video_param(it, lane) else { return Vec::new() };
+    p.keyframes
+        .iter()
+        .map(|k| {
+            let v = match lane {
+                VideoClipLane::Speed => clamp_speed_pct(k.value.as_f64().unwrap_or(100.0)),
+                VideoClipLane::Opacity => k.value.as_f64().unwrap_or(100.0).clamp(0.0, 100.0),
+                VideoClipLane::None => 100.0,
+            };
+            (k.time, v, pos2(x_of(it, body, timeline_time(it, k.time)), video_y_of(body, lane, v)), k.interp)
+        })
+        .collect()
+}
+
+/// Last playable timeline frame start inside `it`.
+fn last_playable_frame(it: &TrackItem, rate: FrameRate) -> Tick {
+    let last_tick = (it.end() - Tick(1)).max(it.start);
+    rate.snap(last_tick).max(it.start)
+}
+
+/// Media time bounds `[lo, hi]` for keyframes inside `it` (handling both forward and reversed clips).
+fn clip_media_bounds(it: &TrackItem, rate: FrameRate) -> (Tick, Tick) {
+    let a = it.moving_source_time_at(it.start);
+    let b = it.moving_source_time_at(last_playable_frame(it, rate));
+    (a.min(b), a.max(b))
+}
+
+/// Draw the active video keyframe lane (Speed or Opacity) over a video clip at `body`.
+pub fn paint_video(p: &egui::Painter, body: Rect, it: &TrackItem, lane: VideoClipLane) {
+    if lane == VideoClipLane::None || (lane == VideoClipLane::Speed && it.frame_hold.is_some()) {
+        return;
+    }
+    let vis = p.clip_rect().intersect(body);
+    if band(body).height() < 6.0 || vis.width() <= 0.0 {
+        return;
+    }
+    let p = p.with_clip_rect(vis);
+    let pts = video_line(it, body, lane, vis.min.x, vis.max.x);
+    let (line_col, key_col) = match lane {
+        VideoClipLane::Speed => (SPEED_LINE_COL, SPEED_KEY_COL),
+        VideoClipLane::Opacity => (Color32::WHITE, KEY_COL),
+        VideoClipLane::None => return,
+    };
+    p.add(egui::Shape::line(pts.iter().map(|q| *q + vec2(0.0, 1.0)).collect(), Stroke::new(1.5, Color32::BLACK)));
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+    for (_, _, c, _) in video_keys(it, body, lane).into_iter().filter(|(_, _, c, _)| vis.expand(6.0).contains(*c)) {
+        icons::paint(&p, Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, key_col);
+    }
+}
+
+/// Whether `pos` is on `clip`'s active video keyframe line, within 4 px.
+pub fn on_video_line(seq: &Sequence, layout: &Layout, clip: ClipId, pos: Pos2, view: &TimelineView) -> Option<VideoClipLane> {
+    let (r, it) = find(seq, layout, clip)?;
+    if r.kind != TrackKind::Video || r.lane || seq.track(r.track).is_none_or(|t| t.locked) {
+        return None;
+    }
+    let lane = view.video_clip_lane(it);
+    if lane == VideoClipLane::None {
+        return None;
+    }
+    let b = body(layout, r, it);
+    if band(b).height() < 6.0 {
+        return None;
+    }
+    let line_y = video_y_of(b, lane, video_val_at(it, lane, t_at(it, b, pos.x)));
+    ((pos.y - line_y).abs() <= 4.0).then_some(lane)
+}
+
+/// Start dragging a video clip's Speed or Opacity line vertically.
+pub fn start_video(seq: &Sequence, layout: &Layout, clip: ClipId, lane: VideoClipLane, at: Pos2) -> Option<LineDrag> {
+    let kind = match lane {
+        VideoClipLane::Speed => DragKind::Speed,
+        VideoClipLane::Opacity => DragKind::Opacity,
+        VideoClipLane::None => return None,
+    };
+    let (r, it) = find(seq, layout, clip)?;
+    let b = body(layout, r, it);
+    let t = t_at(it, b, at.x);
+    let m = it.effect_time_at(t.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
+    let keys = video_param(it, lane).filter(|p| p.is_animated()).map_or([None, None], |p| {
+        let i = p.keyframes.partition_point(|k| k.time <= m);
+        let kv = |j: Option<usize>| j.and_then(|j| p.keyframes.get(j)).map(|k| (k.time, k.value.as_f64().unwrap_or(100.0)));
+        [kv(i.checked_sub(1)), kv(Some(i))]
+    });
+    Some(LineDrag { clip, kind, from: video_val_at(it, lane, t), y: at.y, band_h: band(b).height().max(1.0), keys, last: None })
+}
+
+/// Pen tool or Cmd/Ctrl-click on a video clip's Speed or Opacity line at `x`: add a keyframe there,
+/// clamped to `[it.start, last_playable_frame]` so the last frame is always reachable.
+pub fn add_video_keyframe(app: &mut FilmcraftApp, seq: &Sequence, layout: &Layout, clip: ClipId, lane: VideoClipLane, x: f32) {
+    let Some((eff, pid, _)) = video_lane_spec(lane) else { return };
+    let Some((r, it)) = find(seq, layout, clip) else { return };
+    let rate = seq.settings.frame_rate;
+    let last_f = last_playable_frame(it, rate);
+    let t = rate.snap_nearest(t_at(it, body(layout, r, it), x)).clamp(it.start, last_f);
+    run(app, vec![("effects.addKeyframe", json!({"clip": clip.0, "effect": eff, "param": pid, "time": t.0}))]);
+}
+
+/// An in-flight anchored drag of one video keyframe (Speed or Opacity). Anchoring to the drag's
+/// initial snapshot prevents feedback oscillation when dragging a Speed key changes clip length.
+#[derive(Clone, Copy)]
+struct VideoKeyDrag {
+    clip: ClipId,
+    lane: VideoClipLane,
+    index: usize,
+    media_time: Tick,
+    orig_media_time: Tick,
+    orig_value: f64,
+    press_pos: Pos2,
+    orig_body_w: f32,
+    orig_band_h: f32,
+    orig_source_span: f64,
+    reverse: bool,
+    begun: bool,
+}
+
+fn video_key_drag_id() -> egui::Id {
+    egui::Id::unique("tl-video-key-drag")
+}
+
+fn interp_name(i: Interpolation) -> &'static str {
+    match i {
+        Interpolation::Linear => "linear",
+        Interpolation::Hold => "hold",
+        Interpolation::Bezier => "bezier",
+        Interpolation::AutoBezier => "autoBezier",
+        Interpolation::ContinuousBezier => "continuousBezier",
+        Interpolation::EaseIn => "easeIn",
+        Interpolation::EaseOut => "easeOut",
+    }
+}
+
+/// Interactive keyframes on video clips showing Speed or Opacity lanes: anchored drag in time &
+/// value, plus right-click menu for interpolation and deletion.
+pub fn interact_video(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &Layout, vclip: Rect) {
+    let held: Option<VideoKeyDrag> = ui.data(|d| d.get_temp(video_key_drag_id()));
+    if held.is_some() && crate::framework::escape_pressed(ui.ctx()) {
+        if let Some(h) = held
+            && h.begun
+        {
+            let _ = app.session.execute("edit.undo", json!({}));
+        }
+        ui.data_mut(|d| d.remove::<VideoKeyDrag>(video_key_drag_id()));
+        return;
+    }
+    if held.is_none() && (app.tl.drag.is_some() || !matches!(app.ui.tool, Tool::Selection | Tool::Pen)) {
+        return;
+    }
+    let area = vclip.intersect(layout.content);
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let rate = seq.settings.frame_rate;
+    let mut next = held;
+    let mut acts: Vec<(&str, Value)> = Vec::new();
+
+    // Update an active anchored drag first so moving the keyframe (or shortening the clip) never
+    // loses the drag or jumps to another key.
+    if let (Some(mut h), Some(p)) = (held, pointer)
+        && primary_down
+        && let Some((eff, pid, _)) = video_lane_spec(h.lane)
+        && let Some((_, it)) = find(seq, layout, h.clip)
+        && let Some(param) = video_param(it, h.lane)
+        && let Some(cur_kf) = param.keyframes.get(h.index)
+    {
+        let dy = h.press_pos.y - p.y;
+        let dx = p.x - h.press_pos.x;
+        let new_val = match h.lane {
+            VideoClipLane::Speed => pos_to_speed(speed_to_pos(h.orig_value) + dy / h.orig_band_h.max(1.0)),
+            VideoClipLane::Opacity => ((h.orig_value / 100.0 + (dy / h.orig_band_h.max(1.0)) as f64).clamp(0.0, 1.0)) * 100.0,
+            VideoClipLane::None => h.orig_value,
+        };
+        let (clip_lo, clip_hi) = clip_media_bounds(it, rate);
+        let lo = h.index.checked_sub(1).and_then(|j| param.keyframes.get(j)).map(|k| Tick(k.time.0.saturating_add(1))).unwrap_or(clip_lo).max(clip_lo);
+        let hi = param.keyframes.get(h.index + 1).map(|k| Tick(k.time.0.saturating_sub(1))).unwrap_or(clip_hi).min(clip_hi);
+        let to = if dx.abs() < 2.0 {
+            h.orig_media_time
+        } else if lo <= hi {
+            let dir = if h.reverse { -1.0 } else { 1.0 };
+            let dm = (dx as f64 / h.orig_body_w.max(1.0) as f64) * h.orig_source_span * dir;
+            let raw = Tick(h.orig_media_time.0.saturating_add(dm.round() as i64));
+            let snapped = rate.snap_nearest(raw);
+            if snapped >= lo && snapped <= hi { snapped } else { raw.clamp(lo, hi) }
+        } else {
+            cur_kf.time
+        };
+        let cur_val = cur_kf.value.as_f64().unwrap_or(100.0);
+        if to != cur_kf.time || (new_val - cur_val).abs() > 1e-4 {
+            let params = json!({
+                "clip": h.clip.0,
+                "effect": eff,
+                "param": pid,
+                "mediaTime": cur_kf.time.0,
+                "to": to.0,
+                "value": new_val,
+                "merge": true,
+                "begin": !h.begun,
+            });
+            acts.push(("effects.moveKeyframe", params));
+            h.media_time = to;
+            h.begun = true;
+        }
+        next = Some(h);
+        percent_tip(ui, new_val);
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
+    }
+
+    for r in layout.rows.iter().filter(|r| r.kind == TrackKind::Video && !r.lane) {
+        let Some(tr) = seq.track(r.track).filter(|t| !t.locked) else { continue };
+        let row = r.rect.intersect(area);
+        if row.height() <= 0.0 {
+            continue;
+        }
+        for it in &tr.items {
+            let lane = app.ui.timeline.video_clip_lane(it);
+            let Some((eff, pid, auto_kind)) = video_lane_spec(lane) else { continue };
+            let b = body(layout, r, it);
+            let vis = b.intersect(row);
+            if vis.width() <= 0.0 || band(b).height() < 6.0 {
+                continue;
+            }
+            let edge = EDGE_PX.min(b.width() / 3.0);
+            let (x0, x1) = (vis.min.x.max(b.min.x + edge), vis.max.x.min(b.max.x - edge));
+            if x1 > x0 {
+                let xm = (x0 + x1) / 2.0;
+                let c = pos2(xm, video_y_of(b, lane, video_val_at(it, lane, t_at(it, b, xm))));
+                app.auto.add(&format!("timeline.clip.{}.{auto_kind}", it.id.0), Rect::from_center_size(c, vec2(12.0, 8.0)), eff);
+            }
+            let ks = video_keys(it, b, lane);
+            for (i, &(time, val, c, interp)) in ks.iter().enumerate() {
+                if !vis.expand2(vec2(6.0, 0.0)).contains(c) {
+                    continue;
+                }
+                let kr = Rect::from_center_size(c, vec2(11.0, 11.0));
+                let resp = ui.interact(kr, egui::Id::unique(("tl-video-kf", it.id.0, lane, i)), Sense::click_and_drag());
+                app.auto.add(&format!("timeline.clip.{}.{auto_kind}.kf.{i}", it.id.0), kr, "Keyframe");
+                let mine = next.filter(|h| h.clip == it.id && h.lane == lane && h.index == i);
+                if resp.hovered() || mine.is_some() {
+                    icons::paint(&ui.painter().with_clip_rect(area), Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, Color32::WHITE);
+                    ui.ctx().set_cursor_icon(CursorIcon::Move);
+                }
+                if next.is_none()
+                    && resp.drag_started_by(egui::PointerButton::Primary)
+                    && let Some(p) = pointer
+                {
+                    let (clip_lo, clip_hi) = clip_media_bounds(it, rate);
+                    next = Some(VideoKeyDrag {
+                        clip: it.id,
+                        lane,
+                        index: i,
+                        media_time: time,
+                        orig_media_time: time,
+                        orig_value: val,
+                        press_pos: p,
+                        orig_body_w: b.width().max(1.0),
+                        orig_band_h: band(b).height().max(1.0),
+                        orig_source_span: (clip_hi - clip_lo).0.max(1) as f64,
+                        reverse: it.reverse,
+                        begun: false,
+                    });
+                }
+                resp.context_menu(|ui| {
+                    for kind in Interpolation::ALL {
+                        let label = crate::i18n::t(kind.label());
+                        let text = if kind == interp { format!("✓ {label}") } else { label.to_string() };
+                        let btn = ui.button(text);
+                        app.auto.add(&format!("timeline.clip.{}.{auto_kind}.kf.{i}.interp.{}", it.id.0, interp_name(kind)), btn.rect, label);
+                        if btn.clicked() {
+                            acts.push((
+                                "effects.setInterpolation",
+                                json!({"clip": it.id.0, "effect": eff, "param": pid, "mediaTime": time.0, "interpolation": interp_name(kind)}),
+                            ));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    let b = ui.button(tl!("Delete"));
+                    app.auto.add(&format!("timeline.clip.{}.{auto_kind}.kf.{i}.delete", it.id.0), b.rect, "Delete");
+                    if b.clicked() {
+                        acts.push(("effects.deleteKeyframe", json!({"clip": it.id.0, "effect": eff, "param": pid, "mediaTime": time.0})));
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+    if !primary_down {
+        next = None;
+    }
+    match next {
+        Some(h) => ui.data_mut(|d| {
+            d.insert_temp(video_key_drag_id(), h);
+        }),
+        None => ui.data_mut(|d| d.remove::<VideoKeyDrag>(video_key_drag_id())),
     }
     run(app, acts);
 }

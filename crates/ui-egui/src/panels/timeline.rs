@@ -24,7 +24,7 @@ use crate::state::{ThumbnailMode, TimelineView, Tool};
 use crate::theme::Tokens;
 
 use super::timeline_hit::{
-    EDGE_PX, EdgeKind, Grab, edge_geometry, grab_at, hit_secondary, marker_at, marker_range_rect, marker_rect, marker_under_pointer, work_area_rect,
+    EDGE_PX, EdgeKind, Grab, edge_geometry, hit_secondary, marker_at, marker_range_rect, marker_rect, marker_under_pointer, work_area_rect,
 };
 pub use super::timeline_hit::{Hit, ROLL_PX, hit, selection_trim_kind};
 
@@ -479,6 +479,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // ---- interaction
     interact(app, ui, seq, &layout, rect);
     super::timeline_volume::interact(app, ui, seq, &layout, aclip);
+    super::timeline_volume::interact_video(app, ui, seq, &layout, vclip);
     // track keyframes (drawn and edited on top of the clips)
     super::timeline_automation::show(app, ui, seq, &layout, aclip);
     if cap_n > 0 {
@@ -653,6 +654,8 @@ fn draw_clips(
             draw_clip(app, ctx, &p, body, it, r.kind, selection.contains(&it.id), &t, rate);
             if volume_line {
                 super::timeline_volume::paint(&p, body, it);
+            } else if r.kind == TrackKind::Video && !r.lane {
+                super::timeline_volume::paint_video(&p, body, it, app.ui.timeline.video_clip_lane(it));
             }
             // Show Duplicate Frame Markers: a stripe along the bottom under each repeated frame,
             // in the color of the clip's master clip
@@ -685,6 +688,8 @@ fn draw_clips(
                 draw_clip(app, ctx, &p, body, it, r.kind, true, &t, rate);
                 if volume_line {
                     super::timeline_volume::paint(&p, body, it);
+                } else if r.kind == TrackKind::Video && !r.lane {
+                    super::timeline_volume::paint_video(&p, body, it, app.ui.timeline.video_clip_lane(it));
                 }
                 app.auto.add(&format!("timeline.clip.{}", it.id.0), body.intersect(content), &it.name);
             }

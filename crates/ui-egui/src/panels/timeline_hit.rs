@@ -11,7 +11,7 @@ use filmcraft_project::{ClipId, Sequence, Track, TrackId, TransitionId};
 use filmcraft_time::Tick;
 
 use super::timeline::Layout;
-use crate::state::Tool;
+use crate::state::{TimelineView, Tool, VideoClipLane};
 
 /// How close (px) to a cut the Selection tool rolls instead of rippling when Settings ▸ Trim ▸
 /// "Allow Selection tool to choose Roll and Ripple trims without modifier key" is on.
@@ -286,6 +286,12 @@ pub enum Grab {
         track: TrackId,
         clip: ClipId,
     },
+    /// A video clip's active keyframe line (Speed or Opacity).
+    VideoLane {
+        track: TrackId,
+        clip: ClipId,
+        lane: VideoClipLane,
+    },
     /// Not an edge this tool trims: a clip body, a transition, an empty track, the ruler or
     /// nothing. A clip's `edge` may still be set, for tools that do something else there (Razor,
     /// Slip…).
@@ -297,7 +303,7 @@ impl Grab {
     pub fn hit(self) -> Hit {
         match self {
             Grab::Edge { track, clip, edge, .. } => Hit::Clip { track, clip, edge: Some(edge) },
-            Grab::Volume { track, clip } => Hit::Clip { track, clip, edge: None },
+            Grab::Volume { track, clip } | Grab::VideoLane { track, clip, .. } => Hit::Clip { track, clip, edge: None },
             Grab::Other(h) => h,
         }
     }
@@ -307,12 +313,23 @@ impl Grab {
 /// tools trim at a clip edge and which trim they start. `roll_ripple` is Settings ▸ Trim ▸ "Allow
 /// Selection tool to choose Roll and Ripple trims without modifier key".
 pub fn grab_at(seq: &Sequence, layout: &Layout, pos: Pos2, tool: Tool, mods: Modifiers, roll_ripple: bool) -> Grab {
+    grab_at_view(seq, layout, pos, tool, mods, roll_ripple, None)
+}
+
+/// [`grab_at`], also considering per-clip video keyframe lanes configured on `view`.
+pub fn grab_at_view(seq: &Sequence, layout: &Layout, pos: Pos2, tool: Tool, mods: Modifiers, roll_ripple: bool, view: Option<&TimelineView>) -> Grab {
     let h = hit(seq, layout, pos);
-    if let Hit::Clip { track, clip, edge: None } = h
-        && matches!(tool, Tool::Selection | Tool::Pen)
-        && super::timeline_volume::on_line(seq, layout, clip, pos)
+    if let Hit::Clip { track, clip, edge } = h
+        && (tool == Tool::Pen || (tool == Tool::Selection && edge.is_none()))
     {
-        return Grab::Volume { track, clip };
+        if super::timeline_volume::on_line(seq, layout, clip, pos) {
+            return Grab::Volume { track, clip };
+        }
+        if let Some(v) = view
+            && let Some(lane) = super::timeline_volume::on_video_line(seq, layout, clip, pos, v)
+        {
+            return Grab::VideoLane { track, clip, lane };
+        }
     }
     let Hit::Clip { track, clip, edge: Some(edge) } = h else { return Grab::Other(h) };
     let kind = match tool {

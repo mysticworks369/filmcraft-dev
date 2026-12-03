@@ -1,11 +1,11 @@
 use super::clips::paint_hatch;
 use super::layout::{Layout, max_scroll, min_pps, new_track_at};
-use super::menus::{CLIP_MENU, EditPointTarget, edit_point_menu, gap_menu, marker_menu, multicam_menu, ruler_menu};
+use super::menus::{CLIP_MENU, EditPointTarget, clip_keyframes_menu, edit_point_menu, gap_menu, marker_menu, multicam_menu, ruler_menu};
 use super::snap::{snap, snap_playhead, snap_transition};
 use super::{
     Align2, ClipId, Color32, CursorIcon, Drag, EdgeKind, FilmcraftApp, Grab, HashMap, Hit, MarkerId, MarqueeAnchor, Pos2, Pressed, Rect, Sense, Sequence,
-    Stroke, StrokeKind, Tick, Tokens, Tool, TrackId, TrackItem, TrackKind, Value, edge_geometry, grab_at, hit, hit_secondary, json, marker_at,
-    marker_under_pointer, pos2, selection_trim_kind, vec2,
+    Stroke, StrokeKind, Tick, Tokens, Tool, TrackId, TrackItem, TrackKind, Value, edge_geometry, hit, hit_secondary, json, marker_at, marker_under_pointer,
+    pos2, selection_trim_kind, vec2,
 };
 
 pub(super) fn preview_drag(
@@ -329,7 +329,7 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         && let Some(p) = pos
         && area.contains(p)
     {
-        let g = grab_at(seq, layout, p, tool, mods, roll_ripple);
+        let g = crate::panels::timeline_hit::grab_at_view(seq, layout, p, tool, mods, roll_ripple, Some(&app.ui.timeline));
         let blocked = tool == Tool::Selection
             && match g.hit() {
                 Hit::Clip { clip, .. } => {
@@ -353,8 +353,8 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
                 (Tool::Selection, Grab::Other(Hit::Transition { edge: None, .. })) => CursorIcon::Grab,
                 (_, Grab::Other(Hit::WorkArea { edge: Some(_) })) => CursorIcon::ResizeColumn,
                 (_, Grab::Other(Hit::WorkArea { edge: None })) => CursorIcon::Grab,
-                (_, Grab::Volume { .. }) if tool == Tool::Pen || mods.command => CursorIcon::Crosshair,
-                (_, Grab::Volume { .. }) => CursorIcon::ResizeVertical,
+                (_, Grab::Volume { .. } | Grab::VideoLane { .. }) if tool == Tool::Pen || mods.command => CursorIcon::Crosshair,
+                (_, Grab::Volume { .. } | Grab::VideoLane { .. }) => CursorIcon::ResizeVertical,
                 (Tool::Razor, Grab::Other(Hit::Clip { .. })) => CursorIcon::Crosshair,
                 (Tool::Slip | Tool::Slide, Grab::Other(Hit::Clip { .. })) => CursorIcon::ResizeHorizontal,
                 (Tool::Hand, _) => CursorIcon::Grab,
@@ -399,7 +399,7 @@ fn press_action(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respon
                 Pressed {
                     pos: p,
                     tick: layout.tick_at(p.x),
-                    grab: grab_at(seq, layout, p, tool, mods, roll_ripple),
+                    grab: crate::panels::timeline_hit::grab_at_view(seq, layout, p, tool, mods, roll_ripple, Some(&app.ui.timeline)),
                     v_scroll: layout.v_scroll,
                     a_scroll: layout.a_scroll,
                 }
@@ -407,9 +407,9 @@ fn press_action(app: &mut FilmcraftApp, ctx: &egui::Context, resp: &egui::Respon
         };
         let (p, t) = (pressed.pos, pressed.tick);
         let adding = tool == Tool::Pen || mods.command;
-        // a plain click on a Volume line selects the clip, as anywhere else on it
+        // a plain click on a Volume or Video keyframe line selects the clip, as anywhere else on it
         let grab = match pressed.grab {
-            Grab::Volume { .. } if resp.clicked() && !adding => Grab::Other(pressed.grab.hit()),
+            Grab::Volume { .. } | Grab::VideoLane { .. } if resp.clicked() && !adding => Grab::Other(pressed.grab.hit()),
             g => g,
         };
         start_drag(app, ctx, resp, seq, layout, grab, p, t, (pressed.v_scroll, pressed.a_scroll));
@@ -528,11 +528,8 @@ fn start_drag(
             EdgeKind::Stretch => Drag::Stretch { clip, edge, delta: Tick::ZERO, from: t, linked: !mods.alt },
             EdgeKind::Remix => Drag::Remix { clip, delta: Tick::ZERO, from: t },
         }),
-        (_, Grab::Volume { clip, .. }) if resp.drag_started() => crate::panels::timeline_volume::start(seq, layout, clip, p).map(Drag::Volume),
-        (_, Grab::Volume { clip, .. }) => {
-            crate::panels::timeline_volume::add_keyframe(app, seq, layout, clip, p.x);
-            None
-        }
+        (_, Grab::Volume { clip, .. }) => start_line_drag(app, seq, layout, clip, None, p, resp.drag_started()),
+        (_, Grab::VideoLane { clip, lane, .. }) => start_line_drag(app, seq, layout, clip, Some(lane), p, resp.drag_started()),
         (Tool::Slip, Grab::Other(Hit::Clip { clip, .. })) => Some(start_slip(app, ctx, resp, clip)),
         (Tool::Slide, Grab::Other(Hit::Clip { clip, .. })) => Some(Drag::Slide { clip, delta: Tick::ZERO }),
         (_, Grab::Other(Hit::Clip { clip, track, .. })) => {
@@ -642,6 +639,29 @@ fn track_select_drag_captions(app: &FilmcraftApp, copying: bool, inserting: bool
         return Vec::new();
     }
     app.session.state.caption_selection.iter().map(|c| c.0).collect()
+}
+
+fn start_line_drag(
+    app: &mut FilmcraftApp,
+    seq: &Sequence,
+    layout: &Layout,
+    clip: ClipId,
+    lane: Option<crate::state::VideoClipLane>,
+    p: Pos2,
+    dragging: bool,
+) -> Option<Drag> {
+    match (lane, dragging) {
+        (None, true) => crate::panels::timeline_volume::start(seq, layout, clip, p).map(Drag::Volume),
+        (None, false) => {
+            crate::panels::timeline_volume::add_keyframe(app, seq, layout, clip, p.x);
+            None
+        }
+        (Some(l), true) => crate::panels::timeline_volume::start_video(seq, layout, clip, l, p).map(Drag::Volume),
+        (Some(l), false) => {
+            crate::panels::timeline_volume::add_video_keyframe(app, seq, layout, clip, l, p.x);
+            None
+        }
+    }
 }
 
 /// Escape cancels an ongoing drag or press (#580): the release commits nothing.
@@ -1243,7 +1263,7 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
         && let Some(p) = ctx.input(|i| i.pointer.press_origin())
     {
         app.tl.cancelled = false;
-        let grab = grab_at(seq, layout, p, tool, mods, roll_ripple);
+        let grab = crate::panels::timeline_hit::grab_at_view(seq, layout, p, tool, mods, roll_ripple, Some(&app.ui.timeline));
         // the playhead jumps to a press on the ruler at once, not only once the pointer has moved (#1090)
         if matches!(grab, Grab::Other(Hit::Ruler)) {
             scrub_playhead(app, seq, layout, p, mods.shift);
@@ -1458,6 +1478,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
                     }
                     if cmd == "clip.multicam" {
                         multicam_menu(app, ui, &picked);
+                        continue;
+                    }
+                    if cmd == "clip.showKeyframes" {
+                        clip_keyframes_menu(app, ui, seq, &picked);
                         continue;
                     }
                     let label = match cmd {
