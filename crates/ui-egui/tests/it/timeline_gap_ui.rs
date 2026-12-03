@@ -254,3 +254,113 @@ fn a_narrow_gap_menu_keeps_sync_lock_protection() {
     assert_eq!(*d.harness.state().session.project, *before, "disabled menu cannot move any track");
     assert_eq!(d.harness.state().session.history.undo.len(), undo);
 }
+
+/// Task 11: Gesture matrix for ripple delete (Shift+Delete on a 30-frame clip vs closing a
+/// 30-frame gap and a narrow gap), verifying sync-locked captions, unlocked/unsynced tracks,
+/// spanning sync-locked clip blocking with intelligible reason, and one undo in both paths.
+#[test]
+fn ripple_gap_shortcut_matrix() {
+    // 1. Setup: clip A (0..48), gap/middle 30 frames (48..78), clip B (78..126), plus an unsynced
+    //    V2 clip at frame 90, plus a sync-locked caption cue at frame 100..120.
+    let (mut d, a, b) = Driver::two_clips_at(78);
+    let f30 = d.frame(30);
+    let item = d.harness.state().session.project.items.values().find(|i| i.has_video() && !i.has_audio() && i.as_media().is_some()).unwrap().id;
+    d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {"video": 1, "audio": 0}}));
+    let v2_id = d.harness.state().session.active_sequence().unwrap().video_tracks[1].id;
+    // Unsync V2 and place a clip at frame 90.
+    d.ok("engine.execute", json!({"command": "timeline.setTrack", "params": {"track": v2_id.0, "syncLock": false}}));
+    let unsync_id = filmcraft_project::ClipId(
+        d.ok("engine.execute", json!({"command": "timeline.place", "params": {"track": "V2", "item": item.0, "frame": 90, "duration": f30}}))["clips"][0]
+            .as_u64()
+            .unwrap(),
+    );
+    // Add a sync-locked caption track with a cue after the gap (frames 100..120).
+    let dir = std::env::temp_dir().join(format!("fc-ripple-matrix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let srt = dir.join("cues.srt");
+    // 24fps: 100f = 4.167s, 120f = 5.000s
+    std::fs::write(&srt, "1\r\n00:00:04,167 --> 00:00:05,000\r\nAfter\r\n").unwrap();
+    d.ok("engine.execute", json!({"command": "captions.import", "params": {"path": srt.to_string_lossy()}}));
+    d.frames(3);
+    let cap_start_before = d.harness.state().session.active_sequence().unwrap().caption_tracks[0].captions[0].start.0;
+    let b_start_before = d.start(b);
+    let unsync_before = d.start(unsync_id);
+
+    // 2. Close the 30-frame gap by clicking it and pressing Delete: V1, A1, and sync-locked
+    //    captions all shift left by exactly 30 frames; unsynced V2 stays put; 1 undo restores all.
+    let before_gap_close = d.harness.state().session.project.clone();
+    let undo0 = d.harness.state().session.history.undo.len();
+    d.click_between(a, b, "left");
+    assert!(d.gap().is_object());
+    d.ok("ui.key", json!({"key": "Delete"}));
+    d.frames(3);
+    assert_eq!(d.start(b), b_start_before - f30, "V1 clip shifted left by 30 frames");
+    assert_eq!(d.harness.state().session.active_sequence().unwrap().audio_tracks[0].items[1].start.0, b_start_before - f30, "sync-locked A1 shifted by 30f");
+    assert_eq!(
+        d.harness.state().session.active_sequence().unwrap().caption_tracks[0].captions[0].start.0,
+        cap_start_before - f30,
+        "sync-locked caption shifted left by 30 frames on close_gap"
+    );
+    assert_eq!(d.start(unsync_id), unsync_before, "unsynced V2 did not move");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo0 + 1, "one undo step for gap close");
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(*d.harness.state().session.project, *before_gap_close, "undo restores gap close including captions");
+
+    // 3. Place a 30-frame clip inside the gap (48..78) and Shift+Delete it: shifts V1, A1, and
+    //    sync-locked captions by exactly 30 frames, leaves unsynced V2 alone, 1 undo restores all.
+    let mid_id = filmcraft_project::ClipId(
+        d.ok("engine.execute", json!({"command": "timeline.place", "params": {"track": "V1", "item": item.0, "frame": 48, "duration": f30}}))["clips"][0]
+            .as_u64()
+            .unwrap(),
+    );
+    d.frames(3);
+    let before_shift_del = d.harness.state().session.project.clone();
+    let undo1 = d.harness.state().session.history.undo.len();
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.ok("engine.execute", json!({"command": "timeline.select", "params": {"clips": [mid_id.0]}}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Shift+Delete"}));
+    d.frames(3);
+    assert_eq!(d.start(b), b_start_before - f30, "Shift+Delete shifted V1 clip by 30 frames");
+    assert_eq!(
+        d.harness.state().session.active_sequence().unwrap().caption_tracks[0].captions[0].start.0,
+        cap_start_before - f30,
+        "Shift+Delete shifted sync-locked caption by 30 frames"
+    );
+    assert_eq!(d.start(unsync_id), unsync_before, "unsynced V2 did not move on Shift+Delete");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo1 + 1, "one undo step for Shift+Delete");
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(*d.harness.state().session.project, *before_shift_del, "undo restores Shift+Delete");
+    // Remove mid_id to return to the 30-frame gap, then turn syncLock ON for V2 and span the gap.
+    d.ok("engine.execute", json!({"command": "edit.clear", "params": {"clips": [mid_id.0]}}));
+    d.ok("engine.execute", json!({"command": "timeline.setTrack", "params": {"track": v2_id.0, "syncLock": true}}));
+    let f70 = d.frame(70);
+    d.ok("engine.execute", json!({"command": "timeline.place", "params": {"track": "V2", "item": item.0, "frame": 20, "duration": f70}}));
+    d.frames(3);
+    let before_blocked = d.harness.state().session.project.clone();
+    let undo2 = d.harness.state().session.history.undo.len();
+    d.click_between(a, b, "left");
+    let why = (filmcraft_engine::find_command("edit.rippleDelete").unwrap().enabled)(&d.harness.state().session).unwrap_err();
+    assert!(why.contains("V2") && why.contains("sync"), "intelligible block reason: {why}");
+    d.ok("ui.key", json!({"key": "Delete"}));
+    d.frames(3);
+    assert_eq!(*d.harness.state().session.project, *before_blocked, "blocked gap closure moves nothing");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo2);
+
+    // 4. Narrow 2-frame gap with sync-locked caption shifts cleanly and undoes in 1 step.
+    let (mut dn, na, nb) = Driver::two_clips_at(50);
+    dn.ok("engine.execute", json!({"command": "captions.import", "params": {"path": srt.to_string_lossy()}}));
+    dn.frames(3);
+    let cap_n0 = dn.harness.state().session.active_sequence().unwrap().caption_tracks[0].captions[0].start.0;
+    let before_narrow = dn.harness.state().session.project.clone();
+    dn.click_between(na, nb, "right");
+    dn.ok("ui.click", json!({"id": "timeline.gapMenu.edit.rippleDelete"}));
+    dn.frames(3);
+    assert_eq!(dn.start(nb), dn.frame(48));
+    let f2 = dn.frame(2);
+    assert_eq!(dn.harness.state().session.active_sequence().unwrap().caption_tracks[0].captions[0].start.0, cap_n0 - f2);
+    dn.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(*dn.harness.state().session.project, *before_narrow);
+    let _ = std::fs::remove_dir_all(&dir);
+}

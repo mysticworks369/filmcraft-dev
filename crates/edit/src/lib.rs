@@ -544,6 +544,9 @@ pub fn close_gap(seq: &mut Sequence, track: TrackId, t: Tick) -> Result<()> {
         }
         shift_track_from(tr, gap.end(), -gap.duration);
     }
+    for ct in work.caption_tracks.iter_mut().filter(|c| !c.locked && c.sync_lock) {
+        captions::extract_range(ct, gap);
+    }
     *seq = work;
     Ok(())
 }
