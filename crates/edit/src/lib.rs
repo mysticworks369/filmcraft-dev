@@ -115,10 +115,14 @@ fn split_track_item(track: &mut Track, t: Tick, ctx: &mut EditCtx, links: &mut H
     let mut right = left.clone();
     let cut = t - left.start;
     left.duration = cut;
+    left.fades.fade_out = Tick::ZERO;
+    left.clamp_fades();
     let new_id = ClipId(ctx.alloc());
     right.id = new_id;
     right.start = t;
     right.duration -= cut;
+    right.fades.fade_in = Tick::ZERO;
+    right.clamp_fades();
     if let Some(m_cut) = cut_media {
         if !right.reverse {
             right.source_in = m_cut;
@@ -831,6 +835,7 @@ pub fn move_edge(it: &mut TrackItem, edge: Edge, d: Tick, move_start: bool) {
             it.duration += d;
         }
     }
+    it.clamp_fades();
 }
 
 /// Trim one edge of an item (Selection-tool edge drag = Regular; Ripple tool = Ripple).
@@ -1198,6 +1203,7 @@ pub fn rate_stretch_items(seq: &mut Sequence, clips: &[ClipId], edge: Edge, delt
             it.start += d;
         }
         it.duration = new_dur;
+        it.clamp_fades();
         it.speed = speed;
         clear_time_remap(it);
     }
@@ -1231,6 +1237,7 @@ pub fn retime_item_non_ripple(seq: &mut Sequence, clip: ClipId, orig_source_out:
     let frame = seq.settings.frame_rate.frame_duration();
     let (_, it_mut) = seq.find_item_mut(clip).ok_or(EditError::NoItem(clip))?;
     it_mut.duration = new_dur;
+    it_mut.clamp_fades();
     let track = seq.track_mut(tid).ok_or(EditError::NoTrack(tid))?;
     fades_follow_edges(track, clip);
     transitions_stay_within_clips(track, clip, frame);

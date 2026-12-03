@@ -317,6 +317,8 @@ pub(super) fn draw_clip(
     }
     // clip markers: positioned at their media time mapped through the clip's clock
     draw_clip_markers(app, &clip_p, body, it);
+    // quick clip-corner fades (opacity on video tiles, volume on audio tiles)
+    draw_clip_fades(app, ctx, &clip_p, body, it, t);
     // 1 pt black separator at the clip's left edge
     p.line_segment([pos2(body.min.x + 0.5, body.min.y), pos2(body.min.x + 0.5, body.max.y)], Stroke::new(1.0, Color32::BLACK));
     if selected {
@@ -361,6 +363,110 @@ fn draw_clip_markers(app: &mut FilmcraftApp, clip_p: &egui::Painter, body: Rect,
                 app.auto.add(&format!("timeline.clip.{}.marker.{}", it.id.0, m.id.0), shown, &m.name);
             }
         }
+    }
+}
+
+/// Draw quick clip-corner fade ramps and draggable corner handle boxes on `body`.
+fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::Painter, body: Rect, it: &TrackItem, t: &Tokens) {
+    if it.duration <= Tick::ZERO || body.width() <= 1.0 {
+        return;
+    }
+    let mut fades = it.fades;
+    let dragging_edge = match app.tl.drag {
+        Some(super::Drag::Fade { clip, edge, duration, .. }) if clip == it.id => {
+            fades.set_edge(edge == filmcraft_edit::Edge::In, duration, it.duration, None);
+            Some(edge)
+        }
+        _ => None,
+    };
+    let dur_f = it.duration.0 as f64;
+    const STEPS: usize = 16;
+    let shade = Color32::from_black_alpha(125);
+    let line_col = Color32::from_rgba_unmultiplied(242, 242, 242, 225);
+
+    if fades.fade_in > Tick::ZERO {
+        let fw = ((fades.fade_in.0 as f64 / dur_f) as f32 * body.width()).clamp(0.0, body.width());
+        if fw >= 1.0 {
+            let mut pts = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let u = i as f64 / STEPS as f64;
+                let y = body.max.y - body.height() * fades.in_curve.eval(u) as f32;
+                pts.push(pos2(body.min.x + fw * u as f32, y));
+            }
+            let anchor = pos2(body.min.x, body.min.y);
+            let mut mesh = egui::epaint::Mesh::default();
+            mesh.colored_vertex(anchor, shade);
+            for &pt in &pts {
+                mesh.colored_vertex(pt, shade);
+            }
+            for i in 0..STEPS as u32 {
+                mesh.add_triangle(0, i + 1, i + 2);
+            }
+            clip_p.add(egui::Shape::mesh(mesh));
+            clip_p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+        }
+    }
+
+    if fades.fade_out > Tick::ZERO {
+        let fw = ((fades.fade_out.0 as f64 / dur_f) as f32 * body.width()).clamp(0.0, body.width());
+        if fw >= 1.0 {
+            let x_start = body.max.x - fw;
+            let mut pts = Vec::with_capacity(STEPS + 1);
+            for i in 0..=STEPS {
+                let u = i as f64 / STEPS as f64;
+                let y = body.max.y - body.height() * fades.out_curve.eval(1.0 - u) as f32;
+                pts.push(pos2(x_start + fw * u as f32, y));
+            }
+            let anchor = pos2(body.max.x, body.min.y);
+            let mut mesh = egui::epaint::Mesh::default();
+            mesh.colored_vertex(anchor, shade);
+            for &pt in &pts {
+                mesh.colored_vertex(pt, shade);
+            }
+            for i in 0..STEPS as u32 {
+                mesh.add_triangle(0, i + 1, i + 2);
+            }
+            clip_p.add(egui::Shape::mesh(mesh));
+            clip_p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+        }
+    }
+
+    let hover = ctx.input(|i| i.pointer.hover_pos());
+    let hovered_clip = hover.is_some_and(|hp| body.contains(hp));
+    let clip_rect = clip_p.clip_rect();
+    for (edge, active, id_suffix, label) in [
+        (filmcraft_edit::Edge::In, fades.fade_in > Tick::ZERO, "fadeIn", "Fade In"),
+        (filmcraft_edit::Edge::Out, fades.fade_out > Tick::ZERO, "fadeOut", "Fade Out"),
+    ] {
+        let Some(hr) = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, edge) else { continue };
+        let shown = hr.intersect(clip_rect);
+        if shown.is_positive() {
+            app.auto.add(&format!("timeline.clip.{}.{id_suffix}", it.id.0), shown, label);
+        }
+        let dragging_this = dragging_edge == Some(edge);
+        let hovered_this = hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp));
+        let alpha = if dragging_this || hovered_this || active || hovered_clip {
+            1.0
+        } else if body.width() >= 40.0 {
+            0.55
+        } else {
+            0.0
+        };
+        if alpha <= 0.0 {
+            continue;
+        }
+        let outer_col = Color32::from_rgb(18, 18, 18).gamma_multiply(alpha);
+        let fill_col = if dragging_this || hovered_this { t.accent } else { Color32::from_rgb(218, 218, 218).gamma_multiply(alpha) };
+        let tri_col = if dragging_this || hovered_this { Color32::from_rgb(30, 30, 30) } else { Color32::from_rgb(100, 100, 100).gamma_multiply(alpha) };
+        clip_p.rect_filled(hr, 1.0, fill_col);
+        let inner = hr.shrink(1.5);
+        let tri = if edge == filmcraft_edit::Edge::In {
+            vec![pos2(inner.min.x, inner.max.y), pos2(inner.max.x, inner.min.y), pos2(inner.max.x, inner.max.y)]
+        } else {
+            vec![pos2(inner.min.x, inner.min.y), pos2(inner.min.x, inner.max.y), pos2(inner.max.x, inner.max.y)]
+        };
+        clip_p.add(egui::Shape::convex_polygon(tri, tri_col, Stroke::NONE));
+        clip_p.rect_stroke(hr, 1.0, Stroke::new(1.0, outer_col), StrokeKind::Inside);
     }
 }
 
