@@ -1031,12 +1031,16 @@ fn keyframe_menu(
     if let Some(mask) = target.mask {
         params["mask"] = json!(mask);
     }
-    // A selected keyframe stands for the whole selection, as when dragging it (#1916).
-    let interpolated = if app.ui.keyframe_selection.contains(&target) { json!({"keyframes": app.ui.keyframe_selection}) } else { params.clone() };
+    // A selected keyframe stands for the whole selection, as when dragging it (#1916, #4587).
+    let in_selection = app.ui.keyframe_selection.contains(&target);
+    let batch = if in_selection { json!({"keyframes": app.ui.keyframe_selection}) } else { params.clone() };
     let response = crate::menus::checked_entry(ui, tl!("Clear"), true, None);
     app.auto.add("effectControls.keyframeMenu.clear", response.rect, "Clear");
     if response.clicked() {
-        actions.push(("effects.deleteKeyframe".into(), params.clone()));
+        actions.push(("effects.deleteKeyframe".into(), batch.clone()));
+        if in_selection {
+            app.ui.keyframe_selection.clear();
+        }
         ui.close();
     }
     for group in [
@@ -1054,7 +1058,7 @@ fn keyframe_menu(
             let response = crate::menus::checked_entry(ui, label, true, Some(current == interpolation));
             app.auto.add(&format!("effectControls.keyframeMenu.{key}"), response.rect, label);
             if response.clicked() {
-                let mut params = interpolated.clone();
+                let mut params = batch.clone();
                 params["interpolation"] = json!(key);
                 actions.push(("effects.setInterpolation".into(), params));
                 ui.close();

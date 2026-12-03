@@ -173,6 +173,35 @@ impl FilmcraftApp {
                 // the clips the panel shows: the selected video clip and its linked audio clip, so a
                 // selection on any row the panel displays is removable
                 let shown = crate::panels::effect_controls::selected_clips(self);
+                let live_keys: Vec<_> = self
+                    .session
+                    .active_sequence()
+                    .map(|q| {
+                        self.ui
+                            .keyframe_selection
+                            .iter()
+                            .filter(|k| {
+                                shown.iter().any(|(c, _, _)| c.0 == k.clip)
+                                    && q.find_item(filmcraft_project::ClipId(k.clip))
+                                        .and_then(|(_, it)| it.effects.get(k.effect))
+                                        .and_then(|e| match k.mask {
+                                            Some(m) => e.masks.get(m).and_then(|mk| mk.param(&k.param)),
+                                            None => e.params.get(&k.param),
+                                        })
+                                        .is_some_and(|p| p.keyframes.iter().any(|kf| kf.time == k.time))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !live_keys.is_empty() {
+                    if let Err(e) = menus::invoke(self, ctx, "effects.deleteKeyframe", json!({"keyframes": live_keys})) {
+                        self.ui.status = e;
+                    } else {
+                        self.ui.keyframe_selection.clear();
+                    }
+                    continue;
+                }
                 let remove = match (&self.session.state.selected_effect, &self.session.state.selected_mask) {
                     (Some(e), _) if shown.iter().any(|(c, _, _)| *c == e.clip) => self.session.active_sequence().and_then(|s| {
                         let (_, it) = s.find_item(e.clip)?;

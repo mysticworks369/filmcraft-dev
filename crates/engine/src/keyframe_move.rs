@@ -166,6 +166,55 @@ pub(crate) fn interpolate_many(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// `effects.deleteKeyframe` given a `keyframes` list: removes every listed key in one undo step,
+/// rejecting invalid or duplicate references before mutating anything (#4587, #1590).
+pub(crate) fn delete_many(s: &mut Session, p: &Value) -> Result<Value> {
+    const DEL: &str = "effects.deleteKeyframe";
+    let raw = p.get("keyframes").and_then(Value::as_array).ok_or_else(|| bad(DEL, "need keyframes"))?;
+    if raw.is_empty() || raw.len() > MAX_KEYS {
+        return Err(bad(DEL, "keyframe count must be between 1 and 4096"));
+    }
+    let keys: Vec<Key> = serde_json::from_value(Value::Array(raw.clone())).map_err(|_| bad(DEL, "invalid keyframe reference"))?;
+    let mut unique = HashSet::new();
+    let q = s.active_sequence().ok_or(crate::EngineError::NoSequence)?;
+    let mut remap_clips: HashSet<ClipId> = HashSet::new();
+    for key in &keys {
+        if key.param.len() > 256 || !unique.insert(key.clone()) {
+            return Err(bad(DEL, "duplicate or invalid keyframe reference"));
+        }
+        let (_, it) = q.find_item(ClipId(key.clip)).ok_or_else(|| bad(DEL, "clip does not exist"))?;
+        let effect = it.effects.get(key.effect).ok_or_else(|| bad(DEL, "effect does not exist"))?;
+        let param = match key.mask {
+            Some(mask) => effect.masks.get(mask).and_then(|m| m.param(&key.param)),
+            None => effect.params.get(&key.param),
+        }
+        .ok_or_else(|| bad(DEL, "parameter does not exist"))?;
+        if !param.keyframes.iter().any(|k| k.time == key.time) {
+            return Err(bad(DEL, "keyframe does not exist"));
+        }
+        if effect.effect == "time_remap" && key.param == "speed" {
+            remap_clips.insert(ClipId(key.clip));
+        }
+    }
+    let sync_linked = p.get("linked").and_then(Value::as_bool).unwrap_or(s.state.linked_selection);
+    let removed = s.edit_sequence("Delete Keyframes", |sequence, ctx, _| {
+        let snaps: Vec<_> = remap_clips.iter().filter_map(|c| crate::commands::TimeRemapSnapshot::capture(sequence, *c, sync_linked)).collect();
+        let mut count = 0usize;
+        for key in &keys {
+            let lane = (key.clip, key.effect, key.mask, key.param.clone());
+            let param = param_mut(sequence, &lane, DEL)?;
+            if param.remove_keyframe_at(key.time) {
+                count += 1;
+            }
+        }
+        for snap in snaps {
+            snap.finish(sequence, ctx.min_duration)?;
+        }
+        Ok(count)
+    })?;
+    Ok(json!({"removed": removed}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

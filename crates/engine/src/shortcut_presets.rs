@@ -22,6 +22,8 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     ("script.thumbnailForward", "Shift+Right", "Script"),
     ("edit.clear", "Backspace", "Script"),
     ("edit.clear", "Delete", "Script"),
+    ("edit.clear", "Backspace", "Effect Controls"),
+    ("edit.clear", "Delete", "Effect Controls"),
 ];
 
 /// Premiere Pro's default keyboard (macOS) mapped onto FilmCraft commands. FilmCraft Default takes
@@ -86,6 +88,7 @@ pub const PREMIERE: &[Entry] = &[
     ("edit.pasteInsert", "Cmd+Shift+V", ""),
     ("edit.clear", "Delete", ""),
     ("edit.clear", "Backspace", "Timeline"),
+    ("edit.clear", "Backspace", "Effect Controls"),
     ("edit.rippleDelete", "Shift+Delete", ""),
     ("edit.rippleDelete", "Alt+Backspace", "Timeline"),
     ("edit.duplicate", "Cmd+Shift+/", ""),

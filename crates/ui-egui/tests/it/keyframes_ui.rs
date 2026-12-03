@@ -810,13 +810,12 @@ fn keyframe_menu_has_premieres_rows_and_checks_the_current_interpolation() {
     }
 }
 
-/// #265: with every keyframe selected (⌘A in Effect Controls), Clear from a keyframe's menu still
-/// deletes only the right-clicked keyframe. This pins today's behaviour; Clear acting on the whole
-/// selection, as in Premiere, comes with Select All back in the menu.
+/// #4587: with every keyframe selected (⌘A in Effect Controls), Clear from a selected keyframe's
+/// menu deletes the entire selection in one undo step, as in Premiere.
 #[test]
 fn keyframe_menu_clear_deletes_only_the_clicked_keyframe_of_a_selection() {
     let (mut d, clip) = Driver::demo();
-    let (diamond, time) = three_keyframes_first_easing_in(&mut d, &clip);
+    let (diamond, _time) = three_keyframes_first_easing_in(&mut d, &clip);
     let selected = |d: &mut Driver| d.ok("ui.inspect", json!({}))["ui"]["keyframe_selection"].as_array().map_or(0, Vec::len);
     d.ok("ui.set", json!({"focused": "EffectControls"}));
     d.ok("ui.key", json!({"key": "Cmd+A"}));
@@ -826,6 +825,70 @@ fn keyframe_menu_clear_deletes_only_the_clicked_keyframe_of_a_selection() {
     d.click("effectControls.keyframeMenu.clear");
     let scale = d.scale(&clip).0;
     let position = d.parameter(&clip, "motion", "position").keyframes.len();
-    assert_eq!((scale.len(), position), (1, 1), "2 of 3 keyframes remain: {scale:?}");
-    assert!(!scale.contains(&time), "the right-clicked Scale keyframe is the one deleted");
+    assert_eq!((scale.len(), position), (0, 0), "all 3 selected keyframes are cleared together: {scale:?}");
+}
+
+/// Task 13: 4 keys on 2 parameters, select 3: context-menu Clear, Delete, and Backspace each
+/// remove exactly 3, retain the clip and 4th key, and undo in 1 step. Right-clicking an unselected
+/// key clears only it. Timeline Delete with Timeline focus still deletes the clip.
+#[test]
+fn clear_selected_keyframes_by_menu_and_key() {
+    let (mut d, clip) = Driver::demo();
+    let keys = lane_keys(&mut d, &clip, &[("scale", 0.5), ("scale", 1.5), ("rotation", 1.0), ("rotation", 2.0)]);
+    let counts = |d: &Driver| {
+        let s = d.parameter(&clip, "motion", "scale").keyframes.len();
+        let r = d.parameter(&clip, "motion", "rotation").keyframes.len();
+        (s, r)
+    };
+    assert_eq!(counts(&d), (2, 2));
+    let before = d.harness.state().session.project.clone();
+
+    // Helper: select the first 3 keys (2 on scale, 1 on rotation), leaving keys[3] unselected.
+    let select_three = |d: &mut Driver| {
+        d.harness.state_mut().ui.keyframe_selection = keys[..3].to_vec();
+        d.ok("ui.set", json!({"focused": "EffectControls"}));
+        d.frames(2);
+    };
+
+    // 1. Context-menu Clear on one of the 3 selected keys removes exactly 3 in 1 undo step.
+    select_three(&mut d);
+    let undo0 = d.harness.state().session.history.undo.len();
+    d.right_click(&format!("effectControls.motion.scale.keyframe.{}", keys[0].time.0));
+    d.click("effectControls.keyframeMenu.clear");
+    assert_eq!(counts(&d), (0, 1), "menu Clear removed 3 selected keys and kept the 4th");
+    assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).is_some(), "clip retained");
+    assert_eq!(d.parameter(&clip, "motion", "rotation").keyframes[0].time, keys[3].time);
+    assert_eq!(d.harness.state().session.history.undo.len(), undo0 + 1);
+    d.exec("edit.undo", json!({}));
+    assert_eq!(*d.harness.state().session.project, *before);
+
+    // 2. Delete and Backspace with Effect Controls focused each remove exactly 3 in 1 undo step.
+    for key in ["Delete", "Backspace"] {
+        select_three(&mut d);
+        let undo = d.harness.state().session.history.undo.len();
+        d.ok("ui.key", json!({"key": key}));
+        d.frames(3);
+        assert_eq!(counts(&d), (0, 1), "{key} removed 3 selected keys and kept the 4th");
+        assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).is_some(), "{key} retained clip");
+        assert_eq!(d.parameter(&clip, "motion", "rotation").keyframes[0].time, keys[3].time);
+        assert_eq!(d.harness.state().session.history.undo.len(), undo + 1, "{key} was 1 undo step");
+        d.exec("edit.undo", json!({}));
+        assert_eq!(*d.harness.state().session.project, *before, "undo restores {key}");
+    }
+
+    // 3. Right-clicking the 4th (unselected) key clears ONLY it and leaves the 3 selected keys.
+    select_three(&mut d);
+    d.right_click(&format!("effectControls.motion.rotation.keyframe.{}", keys[3].time.0));
+    d.click("effectControls.keyframeMenu.clear");
+    assert_eq!(counts(&d), (2, 1), "unselected right-click cleared only that 1 key");
+    assert_eq!(d.parameter(&clip, "motion", "rotation").keyframes[0].time, keys[2].time);
+    d.exec("edit.undo", json!({}));
+    assert_eq!(*d.harness.state().session.project, *before);
+
+    // 4. Ordinary Timeline Delete with Timeline focus still deletes the selected timeline clip.
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Delete"}));
+    d.frames(3);
+    assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).is_none(), "Timeline Delete removed the clip");
 }
