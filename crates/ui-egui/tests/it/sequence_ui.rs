@@ -1955,3 +1955,49 @@ fn new_sequence_stays_open_on_invalid_frame_size() {
     assert_eq!(d.label("sequenceSettings.width"), "20000");
     assert_eq!(d.label("sequenceSettings.height"), "20000");
 }
+
+/// Task 15: New Sequence offers Vertical (1080×1920), Square (1080×1080), and Wide (1920×1080),
+/// preserving the chosen timebase and custom pixel sizes without ever producing 9×16 pixels.
+#[test]
+fn new_sequence_social_sizes() {
+    let mut d = Driver::demo();
+    for (id, label_part, exp_w, exp_h) in
+        [("vertical", "1080×1920", 1080u32, 1920u32), ("square", "1080×1080", 1080u32, 1080u32), ("wide", "1920×1080", 1920u32, 1080u32)]
+    {
+        d.ok("ui.menu.invoke", json!({"id": "file.newSequence"}));
+        d.frames(10);
+        // Pick 30 fps first; clicking a size choice must preserve 30 fps.
+        d.click("sequenceSettings.timebase");
+        d.click("sequenceSettings.timebase.option.30/1");
+        let btn = format!("sequenceSettings.size.{id}");
+        assert!(d.label(&btn).contains(label_part), "button shows pixel dimensions: {}", d.label(&btn));
+        d.click(&btn);
+        assert_eq!(d.label("sequenceSettings.width"), exp_w.to_string());
+        assert_eq!(d.label("sequenceSettings.height"), exp_h.to_string());
+        d.click("sequenceSettings.ok");
+        d.frames(3);
+        let q = d.app().session.active_sequence().unwrap();
+        assert_eq!((q.settings.width, q.settings.height), (exp_w, exp_h), "{id} pixel dimensions");
+        assert_ne!((q.settings.width, q.settings.height), (9, 16), "never 9x16 pixels");
+        assert_eq!((q.settings.frame_rate.num, q.settings.frame_rate.den), (30, 1), "{id} preserved 30 fps");
+    }
+
+    // Custom rate (60 fps) + clicking a preset then overriding width/height with custom pixel size.
+    d.ok("ui.menu.invoke", json!({"id": "file.newSequence"}));
+    d.frames(10);
+    d.click("sequenceSettings.timebase");
+    d.click("sequenceSettings.timebase.option.60/1");
+    d.click("sequenceSettings.size.vertical");
+    assert_eq!((d.label("sequenceSettings.width"), d.label("sequenceSettings.height")), ("1080".into(), "1920".into()));
+    {
+        let s = &mut d.app().ui.sequence_settings;
+        (s.width, s.height) = (2560, 1440);
+    }
+    d.frames(2);
+    assert_eq!((d.label("sequenceSettings.width"), d.label("sequenceSettings.height")), ("2560".into(), "1440".into()));
+    d.click("sequenceSettings.ok");
+    d.frames(3);
+    let q = d.app().session.active_sequence().unwrap();
+    assert_eq!((q.settings.width, q.settings.height), (2560, 1440), "custom pixel size preserved");
+    assert_eq!((q.settings.frame_rate.num, q.settings.frame_rate.den), (60, 1), "custom 60 fps preserved");
+}

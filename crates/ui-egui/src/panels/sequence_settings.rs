@@ -358,6 +358,22 @@ fn general(ui: &mut egui::Ui, d: &mut SequenceSettingsDraft, cur: &SequenceSetti
             let ar = ui.label(&a);
             elems.push(("sequenceSettings.aspect".into(), ar.rect, a));
         });
+        if d.new_sequence {
+            row(ui, label_w, "", true, |ui| {
+                for (id, name, w, h) in
+                    [("vertical", t("Vertical"), 1080u32, 1920u32), ("square", t("Square"), 1080u32, 1080u32), ("wide", t("Wide"), 1920u32, 1080u32)]
+                {
+                    let label = format!("{name} ({w}×{h})");
+                    let active = d.width == w && d.height == h;
+                    let b = crate::widgets::accessible_name(ui.selectable_label(active, &label), label.clone());
+                    elems.push((format!("sequenceSettings.size.{id}"), b.rect, label));
+                    if b.clicked() {
+                        d.width = w;
+                        d.height = h;
+                    }
+                }
+            });
+        }
         let r = ui.checkbox(&mut d.scale_motion, tl!("Scale motion effects proportionally when changing frame size"));
         elems.push(("sequenceSettings.scaleMotion".into(), r.rect, d.scale_motion.to_string()));
         row(ui, label_w, "Pixel Aspect Ratio:", false, |ui| fixed_combo(ui, elems, "par", "Pixel Aspect Ratio:", &par_label(cur.par), list_w, NOT_YET));
