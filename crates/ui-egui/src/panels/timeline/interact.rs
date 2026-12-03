@@ -353,7 +353,7 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
         } else {
             match (tool, g) {
                 (_, Grab::Edge { .. }) => CursorIcon::ResizeColumn,
-                (_, Grab::Fade { .. }) => CursorIcon::ResizeHorizontal,
+                (_, Grab::Fade { .. }) => CursorIcon::Default,
                 (Tool::Selection, Grab::Other(Hit::Transition { edge: Some(_), .. })) => CursorIcon::ResizeColumn,
                 (Tool::Selection, Grab::Other(Hit::Transition { edge: None, .. })) => CursorIcon::Grab,
                 (_, Grab::Other(Hit::WorkArea { edge: Some(_) })) => CursorIcon::ResizeColumn,
@@ -914,8 +914,6 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
             Some(Drag::Trim { .. } | Drag::Roll { .. } | Drag::Stretch { .. } | Drag::Remix { .. } | Drag::Transition { edge: Some(_), .. })
         ) {
             ctx.set_cursor_icon(CursorIcon::ResizeColumn);
-        } else if matches!(app.tl.drag, Some(Drag::Fade { .. })) {
-            ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         // a slip shows its offset at the pointer as well as in the Slip Monitor
         if matches!(app.tl.drag, Some(Drag::Slip { .. })) {

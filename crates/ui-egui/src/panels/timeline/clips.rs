@@ -366,8 +366,9 @@ fn draw_clip_markers(app: &mut FilmcraftApp, clip_p: &egui::Painter, body: Rect,
     }
 }
 
-/// Draw quick clip-corner fade ramps and draggable corner handle boxes on `body`.
-fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::Painter, body: Rect, it: &TrackItem, t: &Tokens) {
+/// Draw quick clip-corner fade ramps and draggable corner handle boxes on `body` (Style A: warm
+/// amber-gold glow & highlighted ramp curve while keeping the standard Select arrow cursor).
+fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::Painter, body: Rect, it: &TrackItem, _t: &Tokens) {
     if it.duration <= Tick::ZERO || body.width() <= 1.0 {
         return;
     }
@@ -379,10 +380,21 @@ fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::P
         }
         _ => None,
     };
+    let hover = ctx.input(|i| i.pointer.hover_pos());
+    let hovered_clip = hover.is_some_and(|hp| body.contains(hp));
+    let in_rect = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, filmcraft_edit::Edge::In);
+    let out_rect = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, filmcraft_edit::Edge::Out);
+    let active_in = dragging_edge == Some(filmcraft_edit::Edge::In)
+        || (dragging_edge.is_none() && in_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp))));
+    let active_out = dragging_edge == Some(filmcraft_edit::Edge::Out)
+        || (dragging_edge.is_none() && out_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp))));
+
     let dur_f = it.duration.0 as f64;
     const STEPS: usize = 16;
     let shade = Color32::from_black_alpha(125);
-    let line_col = Color32::from_rgba_unmultiplied(242, 242, 242, 225);
+    let line_idle = Color32::from_rgba_unmultiplied(242, 242, 242, 225);
+    let amber = Color32::from_rgb(251, 191, 36);
+    let amber_glow = Color32::from_rgba_unmultiplied(251, 191, 36, 115);
 
     if fades.fade_in > Tick::ZERO {
         let fw = ((fades.fade_in.0 as f64 / dur_f) as f32 * body.width()).clamp(0.0, body.width());
@@ -403,7 +415,7 @@ fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::P
                 mesh.add_triangle(0, i + 1, i + 2);
             }
             clip_p.add(egui::Shape::mesh(mesh));
-            clip_p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+            clip_p.add(egui::Shape::line(pts, Stroke::new(if active_in { 2.2 } else { 1.5 }, if active_in { amber } else { line_idle })));
         }
     }
 
@@ -427,25 +439,21 @@ fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::P
                 mesh.add_triangle(0, i + 1, i + 2);
             }
             clip_p.add(egui::Shape::mesh(mesh));
-            clip_p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+            clip_p.add(egui::Shape::line(pts, Stroke::new(if active_out { 2.2 } else { 1.5 }, if active_out { amber } else { line_idle })));
         }
     }
 
-    let hover = ctx.input(|i| i.pointer.hover_pos());
-    let hovered_clip = hover.is_some_and(|hp| body.contains(hp));
     let clip_rect = clip_p.clip_rect();
-    for (edge, active, id_suffix, label) in [
-        (filmcraft_edit::Edge::In, fades.fade_in > Tick::ZERO, "fadeIn", "Fade In"),
-        (filmcraft_edit::Edge::Out, fades.fade_out > Tick::ZERO, "fadeOut", "Fade Out"),
+    for (edge, hr_opt, has_fade, active_this, id_suffix, label) in [
+        (filmcraft_edit::Edge::In, in_rect, fades.fade_in > Tick::ZERO, active_in, "fadeIn", "Fade In"),
+        (filmcraft_edit::Edge::Out, out_rect, fades.fade_out > Tick::ZERO, active_out, "fadeOut", "Fade Out"),
     ] {
-        let Some(hr) = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, edge) else { continue };
+        let Some(hr) = hr_opt else { continue };
         let shown = hr.intersect(clip_rect);
         if shown.is_positive() {
             app.auto.add(&format!("timeline.clip.{}.{id_suffix}", it.id.0), shown, label);
         }
-        let dragging_this = dragging_edge == Some(edge);
-        let hovered_this = hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp));
-        let alpha = if dragging_this || hovered_this || active || hovered_clip {
+        let alpha = if active_this || has_fade || hovered_clip {
             1.0
         } else if body.width() >= 40.0 {
             0.55
@@ -455,18 +463,22 @@ fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::P
         if alpha <= 0.0 {
             continue;
         }
-        let outer_col = Color32::from_rgb(18, 18, 18).gamma_multiply(alpha);
-        let fill_col = if dragging_this || hovered_this { t.accent } else { Color32::from_rgb(218, 218, 218).gamma_multiply(alpha) };
-        let tri_col = if dragging_this || hovered_this { Color32::from_rgb(30, 30, 30) } else { Color32::from_rgb(100, 100, 100).gamma_multiply(alpha) };
-        clip_p.rect_filled(hr, 1.0, fill_col);
-        let inner = hr.shrink(1.5);
+        let draw_r = if active_this { hr.expand(0.75) } else { hr };
+        if active_this {
+            clip_p.rect_filled(draw_r.expand(2.0), 2.5, amber_glow);
+        }
+        let outer_col = Color32::from_rgb(18, 18, 20).gamma_multiply(alpha);
+        let fill_col = if active_this { amber } else { Color32::from_rgb(218, 218, 218).gamma_multiply(alpha) };
+        let tri_col = if active_this { Color32::from_rgb(41, 33, 8) } else { Color32::from_rgb(100, 100, 100).gamma_multiply(alpha) };
+        clip_p.rect_filled(draw_r, 1.5, fill_col);
+        let inner = draw_r.shrink(1.5);
         let tri = if edge == filmcraft_edit::Edge::In {
             vec![pos2(inner.min.x, inner.max.y), pos2(inner.max.x, inner.min.y), pos2(inner.max.x, inner.max.y)]
         } else {
             vec![pos2(inner.min.x, inner.min.y), pos2(inner.min.x, inner.max.y), pos2(inner.max.x, inner.max.y)]
         };
         clip_p.add(egui::Shape::convex_polygon(tri, tri_col, Stroke::NONE));
-        clip_p.rect_stroke(hr, 1.0, Stroke::new(1.0, outer_col), StrokeKind::Inside);
+        clip_p.rect_stroke(draw_r, 1.5, Stroke::new(1.0, outer_col), StrokeKind::Inside);
     }
 }
 
