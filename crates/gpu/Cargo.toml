@@ -9,6 +9,9 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+present-probe = []
+
 [dependencies]
 filmcraft-color = { workspace = true }
 filmcraft-frame = { workspace = true }

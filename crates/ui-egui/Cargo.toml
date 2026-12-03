@@ -11,7 +11,7 @@ workspace = true
 
 [features]
 layer-probe = ["filmcraft-render/layer-probe"]
-reverse-trace = ["layer-probe", "filmcraft-codecs/reverse-trace"]
+reverse-trace = ["layer-probe", "filmcraft-codecs/reverse-trace", "filmcraft-gpu/present-probe"]
 
 [dependencies]
 craft-ui = { workspace = true }

@@ -179,6 +179,8 @@ struct Shared {
     /// Jobs a worker has taken from the queue (counted under the queue lock) and not yet finished
     /// recording ([`FrameServer::pending_jobs`]).
     taken: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_uploader: Mutex<Option<filmcraft_gpu::GpuUploader>>,
     #[cfg(feature = "reverse-trace")]
     deadline_trace: AtomicBool,
     #[cfg(feature = "reverse-trace")]
@@ -714,6 +716,8 @@ impl FrameServer {
             raw16: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             taken: AtomicUsize::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_uploader: Mutex::new(None),
             #[cfg(feature = "reverse-trace")]
             deadline_trace: AtomicBool::new(false),
             #[cfg(feature = "reverse-trace")]
@@ -756,6 +760,13 @@ impl FrameServer {
     /// ([`filmcraft_gpu::GpuCompositor::uploads_raw_16bit`]).
     pub fn set_raw_16bit(&self, on: bool) {
         self.shared.raw16.store(on, Ordering::Relaxed);
+    }
+
+    /// Attach (or clear) a thread-safe GPU texture uploader so workers upload plan layers off
+    /// the UI thread before inserting finished plans into the cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_gpu_uploader(&self, uploader: Option<filmcraft_gpu::GpuUploader>) {
+        *self.shared.gpu_uploader.lock().unwrap_or_else(PoisonError::into_inner) = uploader;
     }
 
     /// Collect a [`JobRecord`] per finished job (benchmarks); `take_records` drains them.
@@ -1447,19 +1458,31 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
-                            let mut plans = sh.plans.lock().unwrap_or_else(PoisonError::into_inner);
-                            let evicted = plans.insert(job.key, GpuPlan { plan, prepared });
-                            #[cfg(feature = "layer-probe")]
-                            if profiling {
-                                plan_ready = Some(Instant::now());
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let (plan, prepared) = {
+                                let (mut plan, mut prepared) = (plan, prepared);
+                                if let Some(uploader) = sh.gpu_uploader.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                                    && !job.cancel.load(Ordering::Relaxed)
+                                {
+                                    uploader.upload_plan(&mut plan, &mut prepared);
+                                }
+                                (plan, prepared)
+                            };
+                            if !job.cancel.load(Ordering::Relaxed) {
+                                let mut plans = sh.plans.lock().unwrap_or_else(PoisonError::into_inner);
+                                let evicted = plans.insert(job.key, GpuPlan { plan, prepared });
+                                #[cfg(feature = "layer-probe")]
+                                if profiling {
+                                    plan_ready = Some(Instant::now());
+                                }
+                                drop(plans);
+                                #[cfg(feature = "reverse-trace")]
+                                for evicted_key in evicted {
+                                    sh.record_deadline(evicted_key, DeadlineEventKind::PlanEvicted);
+                                }
+                                #[cfg(not(feature = "reverse-trace"))]
+                                let _ = evicted;
                             }
-                            drop(plans);
-                            #[cfg(feature = "reverse-trace")]
-                            for evicted_key in evicted {
-                                sh.record_deadline(evicted_key, DeadlineEventKind::PlanEvicted);
-                            }
-                            #[cfg(not(feature = "reverse-trace"))]
-                            let _ = evicted;
                         }
                         pv
                     } else {

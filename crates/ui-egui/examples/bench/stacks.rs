@@ -64,6 +64,7 @@ fn measure_run(paths: &[PathBuf], hashes: &[String], scenario: &str, res: &str, 
     let (s, seq) = session(paths);
     let mut bench = sections::new_bench(&s, 8.0);
     bench.draft = draft;
+    bench.attach_display(&display);
     let before = filmcraft_codecs::hw::hw_stats();
     assert_eq!(s.media.open_sources(), 0, "source cache must start cold");
     assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0), "monitor cache must start cold");
@@ -172,6 +173,7 @@ fn scrub_run(paths: &[PathBuf], hashes: &[String], scenario: &str, repetition: u
     let bench = sections::new_bench(&s, 1.0);
     let mut display = playback::Display::new(true);
     assert!(display.gpu_available(), "live scrub requires GPU composition");
+    bench.attach_display(&display);
     assert_eq!(s.media.open_sources(), 0);
     assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
     let hw0 = filmcraft_codecs::hw::hw_stats();
@@ -328,6 +330,7 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                 let bench = sections::new_bench(&s, 1.0);
                 let mut display = playback::Display::new(true);
                 assert!(display.gpu_available());
+                bench.attach_display(&display);
                 assert_eq!(s.media.open_sources(), 0);
                 assert_eq!(bench.server.cache_entries(), (0, 0, 0, 0));
                 let before = filmcraft_codecs::hw::hw_stats();

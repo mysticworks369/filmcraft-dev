@@ -942,3 +942,47 @@ fn output_readback_retires_after_failed_wait_and_recovers() {
     assert!(compositor.map_output_with_wait((u32::MAX, u32::MAX, 256), wait_mapped).is_none());
     assert_recovers(&mut compositor);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn preuploaded_plan_matches_direct_upload_and_releases_cpu_bytes() {
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut direct = GpuCompositor::new(&dev, &q);
+    let mut pre = GpuCompositor::new(&dev, &q);
+    let (w, h) = (32u32, 16u32);
+    let (cw, ch) = (w / 2, h / 2);
+    let y: Vec<u8> = (0..w * h).map(|i| (16 + (i % 219)) as u8).collect();
+    let u: Vec<u8> = (0..cw * ch).map(|i| (64 + (i % 128)) as u8).collect();
+    let v: Vec<u8> = (0..cw * ch).map(|i| (192 - (i % 128)) as u8).collect();
+    let frame = Arc::new(VideoFrame {
+        width: w,
+        height: h,
+        data: PixelData::Yuv8 { planes: [Arc::new(y), Arc::new(u), Arc::new(v)], chroma: Chroma::C420, alpha: None },
+        color: filmcraft_color::ColorInfo::REC709,
+        par: (1, 1),
+        pts: Default::default(),
+    });
+    let plan = FramePlan::Layers { width: w as usize, height: h as usize, layers: vec![PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal)] };
+    let expected_bytes = plan.source_bytes();
+    assert!(expected_bytes > 0);
+
+    direct.composite(&plan);
+    let (_, _, direct_px) = direct.read_output().expect("direct readback");
+
+    let mut pre_plan = plan.clone();
+    let mut prepared = prepare_with(&pre_plan, pre.uploads_raw_16bit());
+    pre.uploader().upload_plan(&mut pre_plan, &mut prepared);
+    assert_eq!(pre_plan.source_bytes(), 0, "plain layers should release CPU pixel buffers after pre-upload");
+    assert_eq!(prepared.bytes(), expected_bytes, "prepared byte accounting should reflect uploaded textures");
+
+    pre.composite_prepared(&pre_plan, Some(&prepared));
+    let (_, _, pre_px) = pre.read_output().expect("pre-uploaded readback");
+    assert_eq!(direct_px, pre_px, "pre-uploaded output must be bit-identical to direct upload");
+    assert_eq!(pre.uploaded_bytes, expected_bytes as u64);
+    // Presenting the same pre-uploaded plan a second time must not double-count uploaded_bytes.
+    pre.composite_prepared(&pre_plan, Some(&prepared));
+    assert_eq!(pre.uploaded_bytes, expected_bytes as u64);
+}

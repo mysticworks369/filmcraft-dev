@@ -107,6 +107,23 @@ pub struct GpuCompositor {
     /// 16-bit Y'CbCr planes upload as they are (`R16Unorm`, [`OPTIONAL_FEATURES`]) instead of
     /// being converted to half floats first.
     raw16: bool,
+    #[cfg(feature = "present-probe")]
+    pub last_timing: PresentTiming,
+    #[cfg(feature = "present-probe")]
+    split_poll: bool,
+}
+
+#[cfg(feature = "present-probe")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PresentTiming {
+    pub create_texture_ms: f64,
+    pub write_texture_ms: f64,
+    pub evict_ms: f64,
+    pub split_blit_poll_ms: f64,
+    pub encode_submit_ms: f64,
+    pub upload_hits: u32,
+    pub upload_misses: u32,
+    pub uploaded_bytes: u64,
 }
 
 /// Device features the compositor uses when the adapter has them; request them with
@@ -202,16 +219,231 @@ pub fn f16_to_f32_fast(h: u16) -> f32 {
     }
 }
 
-/// Half-float texel data for one frame (one byte vector per plane), converted off the UI thread.
-/// 8-bit frames need no conversion and have none.
+/// Half-float texel data for one frame (one byte vector per plane), converted off the UI thread,
+/// and optionally pre-uploaded GPU textures. 8-bit frames without pre-upload need no conversion.
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
     planes: Vec<Vec<u8>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    uploaded: Option<PreUploaded>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct PreUploaded {
+    views: [wgpu::TextureView; 4],
+    kind: u32,
+    code_scale: f32,
+    alpha_scale: f32,
+    chroma: (u32, u32),
+    bytes: usize,
+    counted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Thread-safe handle for uploading a [`FramePlan`]'s layer textures on a worker thread before
+/// the UI thread composites it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct GpuUploader {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    dummy: wgpu::TextureView,
+    raw16: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn metadata_only(f: &VideoFrame) -> VideoFrame {
+    let data = match &f.data {
+        PixelData::Rgba8(_) => PixelData::Rgba8(Arc::new(Vec::new())),
+        PixelData::RgbaF32(_) => PixelData::RgbaF32(Arc::new(Vec::new())),
+        PixelData::Yuv8 { chroma, alpha, .. } => PixelData::Yuv8 {
+            planes: [Arc::new(Vec::new()), Arc::new(Vec::new()), Arc::new(Vec::new())],
+            chroma: *chroma,
+            alpha: alpha.as_ref().map(|_| Arc::new(Vec::new())),
+        },
+        PixelData::Yuv16 { chroma, bits, alpha, .. } => PixelData::Yuv16 {
+            planes: [Arc::new(Vec::new()), Arc::new(Vec::new()), Arc::new(Vec::new())],
+            chroma: *chroma,
+            bits: *bits,
+            alpha: alpha.as_ref().map(|_| Arc::new(Vec::new())),
+        },
+    };
+    VideoFrame { width: f.width, height: f.height, data, color: f.color, par: f.par, pts: f.pts }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn upload_plane_raw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    bytes: &[u8],
+    bpp: u32,
+) -> (wgpu::TextureView, usize) {
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("filmcraft-plane"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    (t.create_view(&Default::default()), bytes.len())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuUploader {
+    fn upload_frame(&self, f: &VideoFrame, prep: Option<&Prepared>) -> PreUploaded {
+        let (w, h) = (f.width, f.height);
+        let dummy = || self.dummy.clone();
+        let mut total_bytes = 0usize;
+        let mut plane = |pw, ph, fmt, bytes: &[u8], bpp| {
+            let (v, n) = upload_plane_raw(&self.device, &self.queue, pw, ph, fmt, bytes, bpp);
+            total_bytes += n;
+            v
+        };
+        let (views, kind, code_scale, alpha_scale, chroma) = match &f.data {
+            PixelData::Rgba8(d) => {
+                let v = plane(w, h, wgpu::TextureFormat::Rgba8UnormSrgb, d, 4);
+                ([v, dummy(), dummy(), dummy()], 0, 1.0, 0.0, (w, h))
+            }
+            PixelData::RgbaF32(d) => {
+                let owned;
+                let half = match prep.and_then(|p| p.planes.first()) {
+                    Some(b) => b.as_slice(),
+                    None => {
+                        owned = f32_to_f16_bytes(d);
+                        &owned
+                    }
+                };
+                let v = plane(w, h, wgpu::TextureFormat::Rgba16Float, half, 8);
+                ([v, dummy(), dummy(), dummy()], 1, 1.0, 0.0, (w, h))
+            }
+            PixelData::Yuv8 { planes, chroma, alpha } => {
+                let (sx, sy) = chroma.shifts();
+                let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+                let y = plane(w, h, wgpu::TextureFormat::R8Unorm, &planes[0], 1);
+                let u = plane(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[1], 1);
+                let v = plane(cw, ch, wgpu::TextureFormat::R8Unorm, &planes[2], 1);
+                let a = alpha.as_ref().map(|a| plane(w, h, wgpu::TextureFormat::R8Unorm, a, 1));
+                let alpha_scale = if a.is_some() { 1.0 } else { 0.0 };
+                ([y, u, v, a.unwrap_or_else(dummy)], 2, 255.0, alpha_scale, (cw, ch))
+            }
+            PixelData::Yuv16 { planes, chroma, bits, alpha } => {
+                let (sx, sy) = chroma.shifts();
+                let (cw, ch) = (w.div_ceil(1 << sx), h.div_ceil(1 << sy));
+                let scale = (1u32 << bits) as f32;
+                let has_cpu_prep = prep.is_some_and(|p| p.planes.len() >= 3);
+                let (y, u, v, a, code_scale, alpha_scale) = if !has_cpu_prep && self.raw16 {
+                    let y = plane(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[0]), 2);
+                    let u = plane(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[1]), 2);
+                    let v = plane(cw, ch, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(&planes[2]), 2);
+                    let a = alpha.as_ref().map(|a| plane(w, h, wgpu::TextureFormat::R16Unorm, bytemuck::cast_slice(a), 2));
+                    (y, u, v, a, 65535.0, 65535.0 / (scale - 1.0))
+                } else {
+                    let owned: Vec<Vec<u8>>;
+                    let ps: &[Vec<u8>] = match prep.filter(|p| p.planes.len() >= 3) {
+                        Some(p) => &p.planes,
+                        None => {
+                            owned = planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect();
+                            &owned
+                        }
+                    };
+                    let y = plane(w, h, wgpu::TextureFormat::R16Float, &ps[0], 2);
+                    let u = plane(cw, ch, wgpu::TextureFormat::R16Float, &ps[1], 2);
+                    let v = plane(cw, ch, wgpu::TextureFormat::R16Float, &ps[2], 2);
+                    let a = alpha.as_ref().and_then(|_| ps.get(3)).map(|b| plane(w, h, wgpu::TextureFormat::R16Float, b, 2));
+                    (y, u, v, a, scale, scale / (scale - 1.0))
+                };
+                let alpha_scale = if a.is_some() { alpha_scale } else { 0.0 };
+                ([y, u, v, a.unwrap_or_else(dummy)], 2, code_scale, alpha_scale, (cw, ch))
+            }
+        };
+        PreUploaded { views, kind, code_scale, alpha_scale, chroma, bytes: total_bytes, counted: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
+    }
+
+    fn upload_layers(&self, layers: &mut [PlanLayer], prep: &mut PreparedPlan, strip_plain: bool) -> bool {
+        if prep.layers.len() < layers.len() {
+            prep.layers.resize_with(layers.len(), || None);
+        }
+        let mut any = false;
+        for (l, slot) in layers.iter_mut().zip(prep.layers.iter_mut()) {
+            let pre = self.upload_frame(&l.frame, slot.as_ref());
+            *slot = Some(Prepared { planes: Vec::new(), uploaded: Some(pre) });
+            if strip_plain && l.fx.is_none() {
+                l.frame = Arc::new(metadata_only(&l.frame));
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Upload the layer textures of `plan` into `prep` and submit the blit commands to the GPU.
+    /// Plain layers without effects release their CPU pixel references after upload so cached
+    /// plans do not retain duplicate pixel buffers.
+    pub fn upload_plan(&self, plan: &mut FramePlan, prep: &mut PreparedPlan) {
+        let uploaded = match plan {
+            FramePlan::Layers { layers, .. } => self.upload_layers(layers, prep, true),
+            FramePlan::Image(img) => {
+                let frame = VideoFrame {
+                    width: img.w as u32,
+                    height: img.h as u32,
+                    data: PixelData::RgbaF32(Arc::new(if prep.image.is_some() { Vec::new() } else { img.px.clone() })),
+                    ..VideoFrame::rgba_f32(1, 1, vec![0.0; 4])
+                };
+                let pre = self.upload_frame(&frame, prep.image.as_ref());
+                prep.image = Some(Prepared { planes: Vec::new(), uploaded: Some(pre) });
+                true
+            }
+            FramePlan::Composite { steps, .. } => {
+                let mut any = false;
+                let mut child_idx = 0usize;
+                for step in steps.iter_mut() {
+                    match step {
+                        PlanStep::Layers(layers) => {
+                            if let Some(child) = prep.children.get_mut(child_idx) {
+                                any |= self.upload_layers(layers, child, false);
+                            }
+                            child_idx += 1;
+                        }
+                        PlanStep::Transition { inputs, .. } => {
+                            for ls in inputs.iter_mut() {
+                                if let Some(child) = prep.children.get_mut(child_idx) {
+                                    any |= self.upload_layers(ls, child, false);
+                                }
+                                child_idx += 1;
+                            }
+                        }
+                        PlanStep::Adjust { .. } => {}
+                    }
+                }
+                any
+            }
+        };
+        if uploaded {
+            // Flush staging-buffer blits immediately so the GPU finishes them before presentation.
+            self.queue.submit([]);
+        }
+    }
 }
 
 impl Prepared {
     pub fn bytes(&self) -> usize {
-        self.planes.iter().map(Vec::len).sum()
+        let cpu: usize = self.planes.iter().map(Vec::len).sum();
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu = self.uploaded.as_ref().map_or(0, |u| u.bytes);
+        #[cfg(target_arch = "wasm32")]
+        let gpu = 0;
+        cpu + gpu
     }
 }
 
@@ -268,10 +500,16 @@ fn codes_to_f16_bytes(v: &[u16], bits: u32) -> Vec<u8> {
 /// Convert a frame's texels for upload (None when it uploads as it is).
 pub fn prepare_frame(f: &VideoFrame) -> Option<Prepared> {
     match &f.data {
-        PixelData::RgbaF32(d) => Some(Prepared { planes: vec![f32_to_f16_bytes(d)] }),
-        PixelData::Yuv16 { planes, bits, alpha, .. } => {
-            Some(Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() })
-        }
+        PixelData::RgbaF32(d) => Some(Prepared {
+            planes: vec![f32_to_f16_bytes(d)],
+            #[cfg(not(target_arch = "wasm32"))]
+            uploaded: None,
+        }),
+        PixelData::Yuv16 { planes, bits, alpha, .. } => Some(Prepared {
+            planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect(),
+            #[cfg(not(target_arch = "wasm32"))]
+            uploaded: None,
+        }),
         PixelData::Rgba8(_) | PixelData::Yuv8 { .. } => None,
     }
 }
@@ -289,7 +527,14 @@ pub fn prepare_with(plan: &FramePlan, raw16: bool) -> PreparedPlan {
     let prepare_layers = |layers: &[PlanLayer]| prepare_layers(layers, raw16);
     match plan {
         FramePlan::Layers { layers, .. } => prepare_layers(layers),
-        FramePlan::Image(img) => PreparedPlan { image: Some(Prepared { planes: vec![f32_to_f16_bytes(&img.px)] }), ..Default::default() },
+        FramePlan::Image(img) => PreparedPlan {
+            image: Some(Prepared {
+                planes: vec![f32_to_f16_bytes(&img.px)],
+                #[cfg(not(target_arch = "wasm32"))]
+                uploaded: None,
+            }),
+            ..Default::default()
+        },
         FramePlan::Composite { steps, .. } => PreparedPlan {
             children: steps
                 .iter()
@@ -549,6 +794,10 @@ impl GpuCompositor {
             cpu_adjustments: 0,
             uploaded_bytes: 0,
             raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            #[cfg(feature = "present-probe")]
+            last_timing: PresentTiming::default(),
+            #[cfg(feature = "present-probe")]
+            split_poll: std::env::var("FILMCRAFT_GPU_SPLIT_POLL").as_deref() == Ok("1"),
         }
     }
 
@@ -556,6 +805,12 @@ impl GpuCompositor {
     /// textures): pass it to [`prepare_with`].
     pub fn uploads_raw_16bit(&self) -> bool {
         self.raw16
+    }
+
+    /// Clone a thread-safe handle for pre-uploading layer textures on worker threads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn uploader(&self) -> GpuUploader {
+        GpuUploader { device: self.device.clone(), queue: self.queue.clone(), dummy: self.dummy.clone(), raw16: self.raw16 }
     }
 
     fn target(
@@ -585,6 +840,8 @@ impl GpuCompositor {
     }
 
     fn plane_texture(&mut self, w: u32, h: u32, format: wgpu::TextureFormat, bytes: &[u8], bpp: u32) -> wgpu::TextureView {
+        #[cfg(feature = "present-probe")]
+        let t_create = std::time::Instant::now();
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("filmcraft-plane"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -595,12 +852,23 @@ impl GpuCompositor {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        #[cfg(feature = "present-probe")]
+        {
+            self.last_timing.create_texture_ms += t_create.elapsed().as_secs_f64() * 1e3;
+        }
+        #[cfg(feature = "present-probe")]
+        let t_write = std::time::Instant::now();
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * bpp), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
+        #[cfg(feature = "present-probe")]
+        {
+            self.last_timing.write_texture_ms += t_write.elapsed().as_secs_f64() * 1e3;
+            self.last_timing.uploaded_bytes += bytes.len() as u64;
+        }
         self.uploaded_bytes += bytes.len() as u64;
         t.create_view(&Default::default())
     }
@@ -617,7 +885,15 @@ impl GpuCompositor {
         self.clock += 1;
         if let Some(u) = self.uploads.get_mut(&key) {
             u.last_used = self.clock;
+            #[cfg(feature = "present-probe")]
+            {
+                self.last_timing.upload_hits += 1;
+            }
             return key;
+        }
+        #[cfg(feature = "present-probe")]
+        {
+            self.last_timing.upload_misses += 1;
         }
         let (w, h) = (f.width, f.height);
         let d0 = self.dummy.clone();
@@ -691,7 +967,11 @@ impl GpuCompositor {
                     let p = match prep {
                         Some(p) => p,
                         None => {
-                            owned = Prepared { planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect() };
+                            owned = Prepared {
+                                planes: planes.iter().chain(alpha.as_ref()).map(|p| codes_to_f16_bytes(p, *bits)).collect(),
+                                #[cfg(not(target_arch = "wasm32"))]
+                                uploaded: None,
+                            };
                             &owned
                         }
                     };
@@ -722,10 +1002,16 @@ impl GpuCompositor {
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
     fn evict_uploads(&mut self) {
         if self.uploads.len() > 24 {
+            #[cfg(feature = "present-probe")]
+            let t0 = std::time::Instant::now();
             let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().map(|(k, u)| (u.last_used, *k)).collect();
             v.sort_unstable();
             for (_, k) in v.into_iter().take(self.uploads.len() - 24) {
                 self.uploads.remove(&k);
+            }
+            #[cfg(feature = "present-probe")]
+            {
+                self.last_timing.evict_ms += t0.elapsed().as_secs_f64() * 1e3;
             }
         }
     }
@@ -865,6 +1151,10 @@ impl GpuCompositor {
     /// [`composite`](Self::composite) with texel conversions already done by [`prepare`] (the
     /// result is identical; only the upload work on this thread differs).
     pub fn composite_prepared(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>) -> (wgpu::TextureView, (u32, u32)) {
+        #[cfg(feature = "present-probe")]
+        {
+            self.last_timing = PresentTiming::default();
+        }
         self.render_plan(plan, prep, true, true)
     }
 
@@ -913,16 +1203,47 @@ impl GpuCompositor {
             .collect();
         let resolved: Vec<&PlanLayer> = layers.iter().zip(&cpu_fx).map(|(l, c)| c.as_ref().unwrap_or(l)).collect();
         let layers = resolved;
-        let keys: Vec<(usize, u32, u32)> = layers
+        enum LayerUpload<'a> {
+            Cached((usize, u32, u32)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Pre(&'a PreUploaded),
+            #[cfg(target_arch = "wasm32")]
+            _Phantom(std::marker::PhantomData<&'a ()>),
+        }
+        let keys: Vec<LayerUpload<'_>> = layers
             .iter()
             .enumerate()
             .map(|(i, l)| {
                 let p = prep.and_then(|p| if matches!(plan, FramePlan::Image(_)) { p.image.as_ref() } else { p.layers.get(i).and_then(Option::as_ref) });
                 // (texels converted beforehand belong to the plan's own frame)
                 let p = if cpu_fx.get(i).is_some_and(Option::is_some) { None } else { p };
-                self.upload(&l.frame, p)
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(pre) = p.and_then(|p| p.uploaded.as_ref()) {
+                    #[cfg(feature = "present-probe")]
+                    {
+                        self.last_timing.upload_hits += 1;
+                    }
+                    if !pre.counted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        self.uploaded_bytes += pre.bytes as u64;
+                        #[cfg(feature = "present-probe")]
+                        {
+                            self.last_timing.uploaded_bytes += pre.bytes as u64;
+                        }
+                    }
+                    return LayerUpload::Pre(pre);
+                }
+                LayerUpload::Cached(self.upload(&l.frame, p))
             })
             .collect();
+        #[cfg(feature = "present-probe")]
+        if self.split_poll {
+            let t_blit = std::time::Instant::now();
+            self.queue.submit([]);
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            self.last_timing.split_blit_poll_ms += t_blit.elapsed().as_secs_f64() * 1e3;
+        }
+        #[cfg(feature = "present-probe")]
+        let t_enc = std::time::Instant::now();
         // (bind group, None for a fixed-function layer or Some(region of the accumulator to copy
         // into the backdrop) for a layer that reads the destination; Some(None): off the output)
         let mut bind_groups = Vec::with_capacity(layers.len());
@@ -933,7 +1254,7 @@ impl GpuCompositor {
         }
         for (l, k) in layers.iter().zip(&keys) {
             // (every frame was just uploaded; a missing upload draws transparent texels)
-            let src = self.src_info(&l.frame, *k).unwrap_or(SrcInfo {
+            let fallback_src = || SrcInfo {
                 kind: 1,
                 code_scale: 1.0,
                 code_levels: 1.0,
@@ -942,10 +1263,37 @@ impl GpuCompositor {
                 size: (l.frame.width, l.frame.height),
                 color: l.frame.color,
                 input: None,
-            });
+            };
+            let (src, views) = match *k {
+                LayerUpload::Cached(key) => {
+                    let src = self.src_info(&l.frame, key).unwrap_or_else(fallback_src);
+                    let views = self.uploads.get(&key).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
+                    (src, views)
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                LayerUpload::Pre(pre) => {
+                    let code_levels = match &l.frame.data {
+                        PixelData::Yuv8 { .. } => 256.0,
+                        PixelData::Yuv16 { bits, .. } => (*bits as f32).exp2(),
+                        _ => 1.0,
+                    };
+                    let src = SrcInfo {
+                        kind: pre.kind,
+                        code_scale: pre.code_scale,
+                        code_levels,
+                        alpha: pre.alpha_scale,
+                        chroma: pre.chroma,
+                        size: (l.frame.width, l.frame.height),
+                        color: l.frame.color,
+                        input: None,
+                    };
+                    (src, pre.views.clone())
+                }
+                #[cfg(target_arch = "wasm32")]
+                LayerUpload::_Phantom(_) => (fallback_src(), std::array::from_fn(|_| self.dummy.clone())),
+            };
             // HDR / wide-gamut Y'CbCr: the planner's input transform, in the shader (#965)
             let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2).and_then(|t| t.gpu_params()), ..src };
-            let views = self.uploads.get(k).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
             let job = match &l.fx {
                 Some(lfx) => {
                     // the source drawn onto the working image (box-decimated by n, as the CPU decodes)
@@ -1086,6 +1434,10 @@ impl GpuCompositor {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
+        #[cfg(feature = "present-probe")]
+        {
+            self.last_timing.encode_submit_ms += t_enc.elapsed().as_secs_f64() * 1e3;
+        }
         (if resolve { out_view } else { accum_view }, (w, h))
     }
 

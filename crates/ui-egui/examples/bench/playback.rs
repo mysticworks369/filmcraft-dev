@@ -138,6 +138,10 @@ struct RefreshOutcome {
     selected: Option<i64>,
     presented: bool,
     presented_at: Instant,
+    #[cfg(feature = "reverse-trace")]
+    poll_ms: f64,
+    #[cfg(feature = "reverse-trace")]
+    gpu_timing: Option<filmcraft_gpu::PresentTiming>,
 }
 
 impl Display {
@@ -170,6 +174,10 @@ impl Display {
         self.gpu.is_some()
     }
 
+    pub fn uploader(&self) -> Option<filmcraft_gpu::GpuUploader> {
+        self.gpu.as_ref().map(|(c, _)| c.uploader())
+    }
+
     pub(super) fn target(&self, seq: ItemId) -> Target {
         match &self.gpu {
             Some((c, _)) => Target::SequencePlan(seq, c.caps()),
@@ -188,6 +196,10 @@ impl Display {
         let selected_frame;
         let lookup_done;
         let mut presented = false;
+        #[cfg(feature = "reverse-trace")]
+        let mut poll_ms = 0.0;
+        #[cfg(feature = "reverse-trace")]
+        let mut gpu_timing = None;
         if let Some((comp, dev)) = self.gpu.as_mut() {
             let selected = if let Some((policy, dir, anchor, fps)) = self.drag_selection {
                 let asked = filmcraft_ui_egui::frames::previous_monitor_requests(&mut self.asked, key, false);
@@ -219,7 +231,14 @@ impl Display {
                 let before = comp.uploaded_bytes;
                 let _ = comp.composite_prepared(&plan.plan, Some(&plan.prepared));
                 // Wait for the GPU so the time includes the upload and the draw.
+                #[cfg(feature = "reverse-trace")]
+                let t_poll = Instant::now();
                 let _ = dev.poll(eframe::wgpu::PollType::wait_indefinitely());
+                #[cfg(feature = "reverse-trace")]
+                {
+                    poll_ms = ms(t_poll.elapsed());
+                    gpu_timing = Some(comp.last_timing);
+                }
                 self.uploaded += comp.uploaded_bytes - before;
                 self.last = Some(k);
                 presented = true;
@@ -245,7 +264,18 @@ impl Display {
             self.present.push(presented_at.saturating_duration_since(t0));
         }
         self.ui_cpu += thread_cpu_time().unwrap_or_default().saturating_sub(c0);
-        RefreshOutcome { exact, lookup_start: t0, lookup_done, selected: selected_frame, presented, presented_at }
+        RefreshOutcome {
+            exact,
+            lookup_start: t0,
+            lookup_done,
+            selected: selected_frame,
+            presented,
+            presented_at,
+            #[cfg(feature = "reverse-trace")]
+            poll_ms,
+            #[cfg(feature = "reverse-trace")]
+            gpu_timing,
+        }
     }
 }
 
@@ -333,6 +363,12 @@ pub struct Bench {
 }
 
 impl Bench {
+    pub fn attach_display(&self, display: &Display) {
+        if std::env::var("FILMCRAFT_GPU_PREUPLOAD").as_deref() == Ok("1") {
+            self.server.set_gpu_uploader(display.uploader());
+        }
+    }
+
     /// Play `seconds` from `start` at `scale`, refreshing like the UI.
     pub fn play(&self, s: &Session, seq: ItemId, display: &mut Display, scale: f32, start: Tick, label: &str) -> PlayReport {
         let q = s.project.sequence(seq).expect("seq");
@@ -382,6 +418,10 @@ impl Bench {
         };
         #[cfg(feature = "reverse-trace")]
         let mut refreshes: Vec<(Instant, i64, f64, Instant, Instant, Option<i64>, bool, bool, Instant, Option<i64>)> = Vec::new();
+        #[cfg(feature = "reverse-trace")]
+        let gpu_probe_print = std::env::var("FILMCRAFT_GPU_PROBE_PRINT").as_deref() == Ok("1");
+        #[cfg(feature = "reverse-trace")]
+        let mut gpu_samples: Vec<(filmcraft_gpu::PresentTiming, f64, f64)> = Vec::new();
         if let Some(slot) = exact_slots.first_mut() {
             *slot = display.last.is_some_and(|k| k.target == target && k.frame == first && k.revision == s.revision && k.size == size && k.draft == self.draft);
         }
@@ -402,6 +442,13 @@ impl Bench {
             let exact = outcome.exact;
             meter.refresh(frame, exact);
             let presented_at = outcome.presented_at;
+            #[cfg(feature = "reverse-trace")]
+            if (gpu_probe_print || trace_deadlines)
+                && outcome.presented
+                && let Some(gt) = outcome.gpu_timing
+            {
+                gpu_samples.push((gt, outcome.poll_ms, ms(presented_at.saturating_duration_since(outcome.lookup_done))));
+            }
             #[cfg(feature = "reverse-trace")]
             if trace_deadlines {
                 let deadline_ms = (rate.tick_of(frame + 1) - start).seconds() * 1000.0;
@@ -438,6 +485,49 @@ impl Bench {
             }
         }
         meter.finish();
+        #[cfg(feature = "reverse-trace")]
+        if gpu_probe_print && !gpu_samples.is_empty() {
+            let s = |f: fn(&(filmcraft_gpu::PresentTiming, f64, f64)) -> f64| {
+                let v: Vec<f64> = gpu_samples.iter().map(f).collect();
+                (pct(&v, 0.5), pct(&v, 0.95), pct(&v, 1.0))
+            };
+            let cr = s(|x| x.0.create_texture_ms);
+            let wr = s(|x| x.0.write_texture_ms);
+            let ev = s(|x| x.0.evict_ms);
+            let sb = s(|x| x.0.split_blit_poll_ms);
+            let en = s(|x| x.0.encode_submit_ms);
+            let po = s(|x| x.1);
+            let to = s(|x| x.2);
+            let hits: u32 = gpu_samples.iter().map(|x| x.0.upload_hits).sum();
+            let misses: u32 = gpu_samples.iter().map(|x| x.0.upload_misses).sum();
+            let mb = gpu_samples.iter().map(|x| x.0.uploaded_bytes).sum::<u64>() as f64 / 1e6;
+            eprintln!(
+                "GPU_PROBE label={label} n={} shown={} mb={mb:.1} hits={hits} misses={misses} | create={:.2}/{:.2}/{:.2} write={:.2}/{:.2}/{:.2} evict={:.2}/{:.2}/{:.2} split_blit={:.2}/{:.2}/{:.2} encode={:.2}/{:.2}/{:.2} poll={:.2}/{:.2}/{:.2} total={:.2}/{:.2}/{:.2}",
+                gpu_samples.len(),
+                meter.shown,
+                cr.0,
+                cr.1,
+                cr.2,
+                wr.0,
+                wr.1,
+                wr.2,
+                ev.0,
+                ev.1,
+                ev.2,
+                sb.0,
+                sb.1,
+                sb.2,
+                en.0,
+                en.1,
+                en.2,
+                po.0,
+                po.1,
+                po.2,
+                to.0,
+                to.1,
+                to.2,
+            );
+        }
         let wall = anchor.elapsed().as_secs_f64();
         // Stop as the app does (drop and cancel prefetch), letting running jobs wind down so their
         // CPU is counted.
