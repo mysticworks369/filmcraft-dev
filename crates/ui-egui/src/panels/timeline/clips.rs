@@ -315,11 +315,52 @@ pub(super) fn draw_clip(
         let tr = pos2(body.max.x, body.min.y);
         clip_p.add(egui::Shape::convex_polygon(vec![tr, tr + vec2(0.0, tri), tr - vec2(tri, 0.0)], Color32::from_white_alpha(220), Stroke::NONE));
     }
+    // clip markers: positioned at their media time mapped through the clip's clock
+    draw_clip_markers(app, &clip_p, body, it);
     // 1 pt black separator at the clip's left edge
     p.line_segment([pos2(body.min.x + 0.5, body.min.y), pos2(body.min.x + 0.5, body.max.y)], Stroke::new(1.0, Color32::BLACK));
     if selected {
         p.rect_stroke(body.shrink(1.0), 0.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
         p.rect_stroke(body, 0.0, Stroke::new(2.0, t.clip_selected_border), StrokeKind::Inside);
+    }
+}
+
+/// Draw clip markers stored on `it` along the top of `body`, mapping each marker's media time
+/// through `it`'s speed / reverse / time-remap clock so it stays on its source frame across moves,
+/// trims and speed changes (#3383).
+fn draw_clip_markers(app: &mut FilmcraftApp, clip_p: &egui::Painter, body: Rect, it: &TrackItem) {
+    if it.markers.is_empty() || it.duration.0 <= 0 {
+        return;
+    }
+    let dur_f = it.duration.0 as f64;
+    let x_of = |t: Tick| body.min.x + ((t.0 - it.start.0) as f64 / dur_f) as f32 * body.width();
+    let y = body.min.y + 1.0;
+    let h = 10.0_f32.min((body.height() - 2.0).max(4.0));
+    let clip_rect = clip_p.clip_rect();
+    for m in &it.markers {
+        let Some((t0, t1)) = it.marker_timeline_range(m.start, m.duration) else { continue };
+        let c = m.custom_color.map_or_else(|| app.session.prefs.labels.rgb(m.color), |c| c.0);
+        let col = Color32::from_rgb(c[0], c[1], c[2]);
+        let x0 = x_of(t0);
+        let x1 = x_of(t1);
+        let glyph = |x: f32| Rect::from_min_size(pos2(x - 3.5, y), vec2(7.0, h));
+        if t1 > t0 && x1 - x0 >= 2.0 {
+            let band = Rect::from_min_max(pos2(x0, y), pos2(x1, y + h));
+            clip_p.rect_filled(band, 0.0, col.gamma_multiply(0.55));
+            crate::widgets::marker_glyph(clip_p, glyph(x0), 3.0, crate::widgets::MarkerPart::Left, col);
+            crate::widgets::marker_glyph(clip_p, glyph(x1), 3.0, crate::widgets::MarkerPart::Right, col);
+            let shown = band.intersect(clip_rect);
+            if shown.is_positive() {
+                app.auto.add(&format!("timeline.clip.{}.marker.{}", it.id.0, m.id.0), shown, &m.name);
+            }
+        } else {
+            let g = glyph(x0);
+            crate::widgets::marker_glyph(clip_p, g, 3.0, crate::widgets::MarkerPart::Whole, col);
+            let shown = g.intersect(clip_rect);
+            if shown.is_positive() {
+                app.auto.add(&format!("timeline.clip.{}.marker.{}", it.id.0, m.id.0), shown, &m.name);
+            }
+        }
     }
 }
 

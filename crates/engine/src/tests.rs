@@ -1542,3 +1542,99 @@ fn negative_place_and_marker_times_are_refused() {
     s.execute("markers.add", json!({"frame": 0, "name": "start"})).unwrap();
     assert!(s.active_sequence().unwrap().markers.iter().any(|m| m.start == Tick::ZERO && m.name == "start"));
 }
+
+/// Task 10: `markers.add` (M) with selected clips covering the playhead marks each covered clip at
+/// its media time (including 200% and reversed clips) in one undo step, adds zero sequence
+/// markers, and preserves explicit-time sequence markers, source routing, duration & custom colors.
+#[test]
+fn add_marker_marks_the_selected_clip_at_the_media_time_under_the_playhead() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("markers.clearAll", json!({})).unwrap();
+    let rate = s.sequence_rate();
+    let (v_id, a_id) = {
+        let q = s.active_sequence().unwrap();
+        (q.video_tracks[0].items[0].id, q.audio_tracks[0].items[0].id)
+    };
+    let ph = rate.tick_of(30);
+    s.execute("playhead.set", json!({"time": ph.0})).unwrap();
+    s.execute("timeline.select", json!({"clips": [v_id.0, a_id.0]})).unwrap();
+
+    let before = s.project.clone();
+    let undo_before = s.history.undo.len();
+    let res = s.execute("markers.add", json!({"name": "Beat", "color": "#112233", "durationFrames": 6})).unwrap();
+    assert_eq!(res["target"], json!("clip"));
+    assert_eq!(s.history.undo.len(), undo_before + 1, "one undo step for both clip markers");
+    {
+        let q = s.active_sequence().unwrap();
+        assert!(q.markers.is_empty(), "zero sequence markers added when selected clips cover playhead");
+        let (_, v_clip) = q.find_item(v_id).unwrap();
+        let (_, a_clip) = q.find_item(a_id).unwrap();
+        assert_eq!(v_clip.markers.len(), 1);
+        assert_eq!(a_clip.markers.len(), 1);
+        assert_eq!(v_clip.markers[0].start, v_clip.source_time_at(ph));
+        assert_eq!(a_clip.markers[0].start, a_clip.source_time_at(ph));
+        assert_eq!(v_clip.markers[0].duration, rate.tick_of(6));
+        assert_eq!(v_clip.markers[0].custom_color, Some(filmcraft_project::HexColor([0x11, 0x22, 0x33])));
+    }
+    // One undo removes both clip markers cleanly.
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(*s.project, *before);
+
+    // Explicit sequence time adds a sequence marker even when clips are selected under the playhead.
+    s.execute("timeline.select", json!({"clips": [v_id.0]})).unwrap();
+    s.execute("markers.add", json!({"frame": 30, "name": "Seq"})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().markers.len(), 1);
+    assert!(s.active_sequence().unwrap().find_item(v_id).unwrap().1.markers.is_empty());
+
+    // No covered selection (clear selection) adds a sequence marker at the playhead.
+    s.execute("timeline.select", json!({"clips": []})).unwrap();
+    s.execute("markers.add", json!({"name": "SeqPh"})).unwrap();
+    assert_eq!(s.active_sequence().unwrap().markers.len(), 2);
+
+    // Source-monitor routing still works.
+    let media_id = s.active_sequence().unwrap().find_item(v_id).unwrap().1.item;
+    s.execute("source.open", json!({"item": media_id.0})).unwrap();
+    let src_before = s.project.item(media_id).unwrap().as_media().unwrap().markers.len();
+    s.execute("markers.add", json!({"target": "source", "time": rate.tick_of(5).0, "name": "Src"})).unwrap();
+    assert_eq!(s.project.item(media_id).unwrap().as_media().unwrap().markers.len(), src_before + 1);
+
+    // 200% clip & reversed clip: marker stays on its source frame after moving and trimming.
+    s.execute("timeline.select", json!({"clips": [v_id.0]})).unwrap();
+    s.execute("clip.speedDuration", json!({"clips": [v_id.0], "speed": 200.0})).unwrap();
+    let (v_track, v_start, v_dur) = {
+        let (tid, it) = s.active_sequence().unwrap().find_item(v_id).unwrap();
+        (tid, it.start, it.duration)
+    };
+    let mid = rate.snap(v_start + Tick(v_dur.0 / 2));
+    s.execute("playhead.set", json!({"time": mid.0})).unwrap();
+    s.execute("markers.add", json!({"name": "Fast"})).unwrap();
+    let fast_media = s.active_sequence().unwrap().find_item(v_id).unwrap().1.markers[0].start;
+    assert_eq!(s.active_sequence().unwrap().find_item(v_id).unwrap().1.marker_timeline_time(fast_media), Some(mid));
+    // Move clip later by 20 frames: timeline position of marker shifts by exactly 20 frames.
+    let shift = rate.tick_of(20);
+    s.execute("timeline.move", json!({"moves": [{"clip": v_id.0, "track": v_track.0, "time": (v_start + shift).0}], "linked": false})).unwrap();
+    let moved_t = s.active_sequence().unwrap().find_item(v_id).unwrap().1.marker_timeline_time(fast_media).unwrap();
+    assert!((moved_t.0 - (mid + shift).0).abs() <= 1, "200% marker tracks move: {moved_t:?} vs {:?}", mid + shift);
+    // Trim head forward by 5 timeline frames: marker stays at the same timeline position (same source frame).
+    s.execute("timeline.trim", json!({"clip": v_id.0, "edge": "in", "delta": rate.tick_of(5).0, "linked": false})).unwrap();
+    let trimmed_t = s.active_sequence().unwrap().find_item(v_id).unwrap().1.marker_timeline_time(fast_media).unwrap();
+    assert!((trimmed_t.0 - (mid + shift).0).abs() <= 1, "200% marker stays on source frame after trim: {trimmed_t:?}");
+
+    // Reversed clip: marker stays on its source frame after move & trim.
+    let v2_id = s.active_sequence().unwrap().video_tracks[0].items[1].id;
+    s.execute("timeline.select", json!({"clips": [v2_id.0]})).unwrap();
+    s.execute("clip.speedDuration", json!({"clips": [v2_id.0], "speed": 100.0, "reverse": true})).unwrap();
+    let (r_start, r_dur) = {
+        let (_, it) = s.active_sequence().unwrap().find_item(v2_id).unwrap();
+        (it.start, it.duration)
+    };
+    let r_mid = rate.snap(r_start + Tick(r_dur.0 / 2));
+    s.execute("playhead.set", json!({"time": r_mid.0})).unwrap();
+    s.execute("markers.add", json!({"name": "Rev"})).unwrap();
+    let rev_media = s.active_sequence().unwrap().find_item(v2_id).unwrap().1.markers[0].start;
+    assert_eq!(s.active_sequence().unwrap().find_item(v2_id).unwrap().1.marker_timeline_time(rev_media), Some(r_mid));
+    s.execute("timeline.trim", json!({"clip": v2_id.0, "edge": "in", "delta": rate.tick_of(4).0, "linked": false})).unwrap();
+    let rev_trimmed = s.active_sequence().unwrap().find_item(v2_id).unwrap().1.marker_timeline_time(rev_media).unwrap();
+    assert!((rev_trimmed.0 - r_mid.0).abs() <= 1, "reversed clip marker stays on source frame after trim: {rev_trimmed:?} vs {r_mid:?}");
+}

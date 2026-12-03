@@ -3149,7 +3149,7 @@ fn build() -> Vec<CommandSpec> {
                     return Ok(v);
                 }
                 let (_seq, ph) = marker_list_mut(s)?;
-                let t = sequence_time_p(s, p, "", "markers.add")?.unwrap_or(ph);
+                let explicit_t = sequence_time_p(s, p, "", "markers.add")?;
                 let name = str_p(p, "name").unwrap_or("").to_string();
                 let comment = str_p(p, "comment").unwrap_or("").to_string();
                 let (color, custom_color) = marker_color_p(p, "markers.add")?.unwrap_or((Label::Green, None));
@@ -3164,6 +3164,58 @@ fn build() -> Vec<CommandSpec> {
                         s.sequence_rate().tick_of(frames)
                     }
                 };
+                // Pressing M (no explicit sequence time) with selected clip(s) under the playhead
+                // marks each covered selected clip at its media time instead of the sequence (#3383).
+                let covered_clips: Vec<ClipId> = if explicit_t.is_none() {
+                    s.active_sequence()
+                        .map(|q| {
+                            s.state
+                                .selection
+                                .iter()
+                                .copied()
+                                .filter(|cid| {
+                                    q.find_item(*cid).is_some_and(|(tid, it)| q.track(tid).is_some_and(|tr| !tr.locked) && it.start <= ph && ph < it.end())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if !covered_clips.is_empty() {
+                    let ids = s.edit_sequence("Add Marker", |q, ctx, _| {
+                        let mut out = Vec::with_capacity(covered_clips.len());
+                        for cid in &covered_clips {
+                            if let Some((_, it)) = q.find_item_mut(*cid) {
+                                let id = MarkerId(ctx.alloc());
+                                let mt = it.source_time_at(ph);
+                                it.markers.push(Marker {
+                                    url: String::new(),
+                                    author: author.clone(),
+                                    custom_color,
+                                    id,
+                                    start: mt,
+                                    duration: dur,
+                                    name: name.clone(),
+                                    comment: comment.clone(),
+                                    kind: MarkerKind::Comment,
+                                    color,
+                                });
+                                it.markers.sort_by_key(|m| m.start);
+                                out.push(id);
+                            }
+                        }
+                        Ok(out)
+                    })?;
+                    let first = ids.first().map(|m| m.0).unwrap_or(0);
+                    return Ok(json!({
+                        "marker": first,
+                        "markers": ids.iter().map(|m| m.0).collect::<Vec<_>>(),
+                        "clips": covered_clips.iter().map(|c| c.0).collect::<Vec<_>>(),
+                        "target": "clip",
+                    }));
+                }
+                let t = explicit_t.unwrap_or(ph);
                 let id = s.edit_sequence("Add Marker", |q, ctx, _| {
                     let id = MarkerId(ctx.alloc());
                     q.markers.push(Marker {

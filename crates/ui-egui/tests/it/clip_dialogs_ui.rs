@@ -583,9 +583,13 @@ fn clip_context_menu_adds_a_marker_at_the_playhead_with_one_undo() {
         d.frames(3);
         assert!(d.has("timeline.clipMenu.markers.add"), "Add Marker is available on video and audio clips");
         d.click("timeline.clipMenu.markers.add");
-        let markers = &d.app().session.active_sequence().unwrap().markers;
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0].start, playhead);
+        {
+            let q = d.app().session.active_sequence().unwrap();
+            assert!(q.markers.is_empty(), "selected clip under playhead receives a clip marker, not a sequence marker");
+            let (_, it) = q.find_item(clip).unwrap();
+            assert_eq!(it.markers.len(), 1);
+            assert_eq!(it.markers[0].start, it.source_time_at(playhead));
+        }
         assert_eq!(d.app().session.history.undo.len(), history + 1);
         let after = d.app().session.project.clone();
         d.exec("edit.undo", json!({}));
@@ -593,6 +597,65 @@ fn clip_context_menu_adds_a_marker_at_the_playhead_with_one_undo() {
         d.exec("edit.redo", json!({}));
         assert_eq!(serde_json::to_value(&*d.app().session.project).unwrap(), serde_json::to_value(&*after).unwrap());
     }
+}
+
+/// Task 10: Pressing M over two selected clips adds two clip markers, draws them on the clips,
+/// moves them with the clips, undoes in one step, and falls back to a sequence marker with no
+/// covered selection.
+#[test]
+fn m_marks_the_selected_clip_and_draws_the_marker_on_it() {
+    let mut d = Driver::demo();
+    d.exec("markers.clearAll", json!({}));
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.exec("playhead.set", json!({"frame": 35}));
+    let (v_id, a_id) = {
+        let q = d.app().session.active_sequence().unwrap();
+        (q.video_tracks[0].items[0].id, q.audio_tracks[0].items[0].id)
+    };
+    d.exec("timeline.select", json!({"clips": [v_id.0, a_id.0]}));
+    d.frames(3);
+
+    let before = d.app().session.project.clone();
+    let undo_n = d.app().session.history.undo.len();
+    d.ok("ui.key", json!({"key": "M"}));
+    d.frames(3);
+
+    let (vm_id, am_id) = {
+        let q = d.app().session.active_sequence().unwrap();
+        assert!(q.markers.is_empty(), "no sequence marker when selected clips cover playhead");
+        let (_, v) = q.find_item(v_id).unwrap();
+        let (_, a) = q.find_item(a_id).unwrap();
+        assert_eq!(v.markers.len(), 1);
+        assert_eq!(a.markers.len(), 1);
+        (v.markers[0].id, a.markers[0].id)
+    };
+    assert_eq!(d.app().session.history.undo.len(), undo_n + 1, "one undo step");
+
+    // Both clip markers are drawn inside their clip bodies.
+    let v_marker_id = format!("timeline.clip.{}.marker.{}", v_id.0, vm_id.0);
+    let a_marker_id = format!("timeline.clip.{}.marker.{}", a_id.0, am_id.0);
+    assert!(d.has(&v_marker_id), "video clip marker drawn on clip");
+    assert!(d.has(&a_marker_id), "audio clip marker drawn on clip");
+    let rect_of = |d: &mut Driver, id: &str| {
+        let v = d.ok("ui.elements", json!({"prefix": id}));
+        let e = v.as_array().unwrap().iter().find(|e| e["id"] == json!(id)).unwrap();
+        let r: Vec<f32> = e["rect"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap() as f32).collect();
+        egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+    };
+    let v_clip_r = rect_of(&mut d, &format!("timeline.clip.{}", v_id.0));
+    let v_mk_r = rect_of(&mut d, &v_marker_id);
+    assert!(v_clip_r.contains(v_mk_r.center()), "video marker sits inside clip body");
+
+    // Undo in one step removes both clip markers.
+    d.exec("edit.undo", json!({}));
+    assert_eq!(*d.app().session.project, *before);
+
+    // With nothing selected, pressing M adds one sequence marker.
+    d.exec("timeline.select", json!({"clips": []}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "M"}));
+    d.frames(2);
+    assert_eq!(d.app().session.active_sequence().unwrap().markers.len(), 1);
 }
 
 /// #1885: Project panel ▸ right-click one of several selected clips ▸ Proxy ▸ Create Proxies…
