@@ -424,7 +424,10 @@ fn timeline_keyframes_double_click_arrow_nav_and_delete() {
     assert_eq!(d.level(pair.audio).1.len(), 1, "double-click on Volume line added 1st keyframe");
     assert!(d.harness.state().ui.timeline_keyframe_focus, "adding a keyframe activates timeline keyframe focus");
 
-    // 2. Track-header ◆ adds a 2nd keyframe at playhead (at 50% of clip).
+    // 2. Track-header faded diamond illuminates on click (revealing ‹ ◆ › and Volume bar),
+    // and clicking the illuminated ◆ adds a 2nd keyframe at playhead (at 50% of clip).
+    assert!(d.find("timeline.track.A1.kfPrev").is_none(), "A1 header shows only faded diamond until clicked");
+    assert!(d.find("timeline.track.A1.clipLane").is_none(), "A1 lane bar hidden until illuminated");
     let a_start = d.item(pair.audio).start;
     let a_dur = d.item(pair.audio).duration;
     let rate = d.harness.state().session.sequence_rate();
@@ -432,8 +435,11 @@ fn timeline_keyframes_double_click_arrow_nav_and_delete() {
     d.exec("playhead.set", json!({"time": mid_tick.0}));
     d.frames(2);
     d.click("timeline.track.A1.kfToggle");
+    assert!(d.find("timeline.track.A1.kfPrev").is_some(), "illuminating A1 reveals ‹ › arrows");
+    assert!(d.find("timeline.track.A1.clipLane").is_some(), "illuminating A1 reveals Volume bar underneath");
+    d.click("timeline.track.A1.kfToggle");
     let keys_two = d.level(pair.audio).1;
-    assert_eq!(keys_two.len(), 2, "header ◆ added 2nd keyframe at playhead");
+    assert_eq!(keys_two.len(), 2, "illuminated header ◆ added 2nd keyframe at playhead");
 
     // 3. Cmd-click + drag on the Volume line adds a 3rd keyframe and pulls ONLY that new keyframe down.
     let from = egui::pos2((clip_r[0] + clip_r[2] * 0.78) as f32, line_y as f32);
@@ -463,10 +469,19 @@ fn timeline_keyframes_double_click_arrow_nav_and_delete() {
     assert_eq!(d.level(pair.audio).1.len(), 2, "Timeline Delete removed only the selected keyframe");
     assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(pair.audio)).is_some(), "clip stays intact");
 
-    // 6. Video track header lane pill turns on Opacity line; double-click+drag adds & lowers an
-    // Opacity keyframe directly on the video clip, and Delete removes it without deleting the clip.
+    // 6. Video track header starts as a faded diamond; selecting clip + clicking ◆ illuminates
+    // ‹ ◆ › + Opacity ▾ bar and enables the Opacity curve; clicking the bar switches to Speed ▾
+    // and back to Opacity ▾; double-click+drag adds & lowers an Opacity keyframe; Delete removes
+    // only the keyframe; deselecting collapses the header back to the faded diamond.
+    assert!(d.find("timeline.track.V1.clipLane").is_none(), "V1 lane bar hidden until illuminated");
     d.exec("timeline.select", json!({"clips": [pair.video]}));
     d.frames(2);
+    d.click("timeline.track.V1.kfToggle");
+    assert!(d.find("timeline.track.V1.kfPrev").is_some(), "illuminated V1 shows ‹ › arrows");
+    assert!(d.find("timeline.track.V1.clipLane").is_some(), "illuminated V1 shows Opacity ▾ bar");
+    assert!(d.find(&format!("timeline.clip.{}.opacity", pair.video)).is_some(), "illuminating V1 enabled Opacity curve");
+    d.click("timeline.track.V1.clipLane");
+    assert!(d.find(&format!("timeline.clip.{}.speed", pair.video)).is_some(), "clicking single bar switched to Speed");
     d.click("timeline.track.V1.clipLane");
     let v_op_line = d.rect(&format!("timeline.clip.{}.opacity", pair.video));
     let v_clip_r = d.rect(&format!("timeline.clip.{}", pair.video));
@@ -479,4 +494,7 @@ fn timeline_keyframes_double_click_arrow_nav_and_delete() {
     d.frames(2);
     let v_keys_after = d.item(pair.video).effect("opacity").unwrap().param("opacity").unwrap().keyframes.len();
     assert_eq!(v_keys_after, 0, "Timeline Delete removed the video Opacity keyframe without deleting clip");
+    d.exec("timeline.select", json!({"clips": []}));
+    d.frames(2);
+    assert!(d.find("timeline.track.V1.clipLane").is_none(), "deselecting collapses V1 back to faded diamond");
 }

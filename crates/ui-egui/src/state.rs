@@ -582,6 +582,10 @@ pub struct UiState {
     /// Marker actively selected on the Timeline (highlights in amber-gold; Delete removes only it).
     #[serde(skip)]
     pub selected_marker: Option<SelectedMarker>,
+    /// Track IDs whose header keyframe diamond is currently illuminated (showing `< ◆ >` and the
+    /// lane bar underneath while a clip on that track is selected).
+    #[serde(skip)]
+    pub expanded_kf_tracks: std::collections::BTreeSet<u64>,
     /// Essential Sound sub-tab: "Edit" or "Browse".
     #[serde(default)]
     pub essential_sound_tab: String,
@@ -1123,6 +1127,7 @@ impl Default for UiState {
             keyframe_selection: Vec::new(),
             timeline_keyframe_focus: false,
             selected_marker: None,
+            expanded_kf_tracks: std::collections::BTreeSet::new(),
             essential_sound_tab: "Edit".into(),
             tts: Default::default(),
             export: Default::default(),
