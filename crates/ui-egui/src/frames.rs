@@ -945,6 +945,18 @@ impl FrameServer {
         let step = speed.abs().max(1.0) as i64;
         let fps = rate.as_f64() * speed.abs().max(1.0) / step as f64;
         let (lead, stride) = if preroll { (1, 1) } else { playback_plan(self.render_cost(), fps, self.shared.workers) };
+        #[cfg(feature = "reverse-trace")]
+        let mut missing_window = if preroll {
+            None
+        } else {
+            match std::env::var("FILMCRAFT_PLAYBACK_WINDOW").as_deref() {
+                Ok("1") => Some(1usize),
+                Ok("2") => Some(2usize),
+                _ => None,
+            }
+        };
+        #[cfg(feature = "reverse-trace")]
+        let (lead, stride) = if missing_window.is_some() { (1, 1) } else { (lead, stride) };
         if lead <= 1 {
             // the frame due now; once the clock runs, the frames before it are late
             self.request_job(FrameRequest {
@@ -975,6 +987,16 @@ impl FrameServer {
         for i in 0..ahead {
             let f = key.frame + (lead + i * stride) * dir * step;
             if f >= 0 {
+                #[cfg(feature = "reverse-trace")]
+                if let Some(remaining) = &mut missing_window {
+                    if self.is_ready(&FrameKey { frame: f, ..key }) {
+                        continue;
+                    }
+                    if *remaining == 0 {
+                        break;
+                    }
+                    *remaining -= 1;
+                }
                 // forward play: frames before the playhead are late (reverse play skips nothing)
                 let late = (!preroll && dir > 0).then(|| rate.tick_of(f) - rate.tick_of(key.frame));
                 self.request_job(FrameRequest {

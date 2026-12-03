@@ -421,6 +421,7 @@ fn varied_releases(repeat: usize, scenario: &str) -> Vec<Value> {
                         row["peak_source_bytes"] = json!(release_peak);
                         if let Some(trace) = play_trace {
                             row["playback_source_trace"] = json!(trace);
+                            row["playback_start_order"] = json!(play.started_frames);
                             row["playback_peak_bytes"] = json!(filmcraft_codecs::gop::reverse_trace::peak_bytes());
                         }
                         row["boundary"] = json!(boundary);

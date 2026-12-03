@@ -261,6 +261,8 @@ pub struct PlayReport {
     pub preroll_ms: f64,
     /// Slots whose exact picture was on screen before the slot ended, including the tail.
     pub exact_slots: Vec<bool>,
+    #[cfg(feature = "reverse-trace")]
+    pub started_frames: Vec<i64>,
     /// First presented picture after the initial frame, measured from Play (including preroll).
     pub first_motion_ms: Option<f64>,
     #[cfg(feature = "layer-probe")]
@@ -407,6 +409,12 @@ impl Bench {
             load: load_avg(),
             preroll_ms,
             exact_slots,
+            #[cfg(feature = "reverse-trace")]
+            started_frames: {
+                let mut jobs: Vec<_> = recs.iter().filter(|r| r.key.target == target && r.key.size == size).collect();
+                jobs.sort_by_key(|r| r.started);
+                jobs.iter().map(|r| r.key.frame).collect()
+            },
             first_motion_ms,
             ..Default::default()
         };
