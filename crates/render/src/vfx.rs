@@ -196,6 +196,13 @@ impl FxEnv for ItemEnv<'_> {
         ] {
             h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
         }
+        if let Some(p) = self.item.time_remap_param() {
+            h = (h ^ p.value.as_f64().unwrap_or(100.0).to_bits()).wrapping_mul(0x0100_0000_01b3);
+            for k in &p.keyframes {
+                h = (h ^ k.time.0 as u64).wrapping_mul(0x0100_0000_01b3);
+                h = (h ^ k.value.as_f64().unwrap_or(100.0).to_bits()).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
         h
     }
 }

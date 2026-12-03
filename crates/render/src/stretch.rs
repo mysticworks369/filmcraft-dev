@@ -109,14 +109,23 @@ fn key(item: &TrackItem, sr: u32, w: usize) -> Key {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (item.item, item.start, item.duration, item.source_in, item.speed.to_bits(), item.reverse, item.audio_stream).hash(&mut h);
+    if let Some(p) = item.time_remap_param() {
+        true.hash(&mut h);
+        p.value.as_f64().unwrap_or(100.0).to_bits().hash(&mut h);
+        p.keyframes.len().hash(&mut h);
+        for k in &p.keyframes {
+            (k.time, k.value.as_f64().unwrap_or(100.0).to_bits(), k.interp as u8, k.in_influence.to_bits(), k.out_influence.to_bits()).hash(&mut h);
+        }
+    }
     (&item.source_channels, w).hash(&mut h);
     (item.id.0, h.finish(), sr)
 }
 
 /// Whether the clip's audio is time-stretched rather than resampled: Maintain Audio Pitch is on
-/// and the clip plays at another speed (`speed` = its absolute speed). A frame hold has no speed.
+/// and the clip plays at another speed (`speed` = its absolute speed) or has an active speed ramp.
+/// A frame hold has no speed.
 pub(crate) fn applies(item: &TrackItem, speed: f64) -> bool {
-    item.maintain_pitch && item.frame_hold.is_none() && speed.is_finite() && (speed - 1.0).abs() >= 1e-9
+    item.maintain_pitch && item.frame_hold.is_none() && (item.has_time_remap() || (speed.is_finite() && (speed - 1.0).abs() >= 1e-9))
 }
 
 /// The clip's source audio for timeline samples `[a0, a0 + n)` (inside the clip), time-stretched

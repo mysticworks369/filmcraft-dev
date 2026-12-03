@@ -73,8 +73,12 @@ pub(crate) fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
         if key.time < a.min(b) || key.time > a.max(b) {
             return Err(bad(COMMAND, "keyframe is outside the visible clip range"));
         }
-        let da = (a - key.time).0 as f64 / speed;
-        let db = (b - key.time).0 as f64 / speed;
+        let (da, db) = if it.has_time_remap() {
+            let cur_t = it.timeline_time_of(key.time);
+            ((it.start - cur_t).0 as f64, (it.end() - frame - cur_t).0 as f64)
+        } else {
+            ((a - key.time).0 as f64 / speed, (b - key.time).0 as f64 / speed)
+        };
         low = low.max(da.min(db).ceil() as i64);
         high = high.min(da.max(db).floor() as i64);
         saved.push((k.clone(), speed));
@@ -87,13 +91,28 @@ pub(crate) fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"delta":0,"keyframes":keys}));
     }
     let mut lanes: BTreeMap<Lane, Vec<(Tick, Keyframe)>> = BTreeMap::new();
+    let mut remap_clips: HashSet<ClipId> = HashSet::new();
     for (key, (mut k, speed)) in keys.iter_mut().zip(saved) {
         let from = key.time;
-        k.time += Tick((delta as f64 * speed).round() as i64);
+        if let Some((_, it)) = q.find_item(ClipId(key.clip)) {
+            if it.effects.get(key.effect).is_some_and(|e| e.effect == "time_remap") && key.param == "speed" {
+                remap_clips.insert(ClipId(key.clip));
+            }
+            if it.has_time_remap() {
+                let target_t = it.timeline_time_of(from) + Tick(delta);
+                k.time = it.moving_source_time_at(target_t);
+            } else {
+                k.time += Tick((delta as f64 * speed).round() as i64);
+            }
+        } else {
+            k.time += Tick((delta as f64 * speed).round() as i64);
+        }
         key.time = k.time;
         lanes.entry((key.clip, key.effect, key.mask, key.param.clone())).or_default().push((from, k));
     }
-    s.edit_sequence("Move Keyframes", |sequence, _, _| {
+    let sync_linked = p.get("linked").and_then(Value::as_bool).unwrap_or(s.state.linked_selection);
+    s.edit_sequence("Move Keyframes", |sequence, ctx, _| {
+        let snaps: Vec<_> = remap_clips.iter().filter_map(|c| crate::commands::TimeRemapSnapshot::capture(sequence, *c, sync_linked)).collect();
         for (lane, moved) in lanes {
             let param = param_mut(sequence, &lane, COMMAND)?;
             let from: HashSet<_> = moved.iter().map(|(t, _)| *t).collect();
@@ -103,6 +122,9 @@ pub(crate) fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
             param.keyframes.retain(|k| !from.contains(&k.time) && !to.contains(&k.time));
             param.keyframes.extend(moved.into_iter().map(|(_, k)| k));
             param.keyframes.sort_by_key(|k| k.time);
+        }
+        for snap in snaps {
+            snap.finish(sequence, ctx.min_duration)?;
         }
         Ok(())
     })?;
@@ -119,12 +141,28 @@ pub(crate) fn interpolate_many(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let keys: Vec<Key> = serde_json::from_value(Value::Array(raw.clone())).map_err(|_| bad(SET, "invalid keyframe reference"))?;
     let kind = crate::commands::interpolation_p(p);
-    s.edit_sequence("Keyframe Interpolation", |sequence, _, _| {
+    let sync_linked = p.get("linked").and_then(Value::as_bool).unwrap_or(s.state.linked_selection);
+    s.edit_sequence("Keyframe Interpolation", |sequence, ctx, _| {
+        let mut remap_clips: HashSet<ClipId> = HashSet::new();
+        for key in &keys {
+            if sequence
+                .find_item(ClipId(key.clip))
+                .and_then(|(_, it)| it.effects.get(key.effect))
+                .is_some_and(|e| e.effect == "time_remap")
+                && key.param == "speed"
+            {
+                remap_clips.insert(ClipId(key.clip));
+            }
+        }
+        let snaps: Vec<_> = remap_clips.iter().filter_map(|c| crate::commands::TimeRemapSnapshot::capture(sequence, *c, sync_linked)).collect();
         for key in &keys {
             let lane = (key.clip, key.effect, key.mask, key.param.clone());
             let param = param_mut(sequence, &lane, SET)?;
             let k = param.keyframes.iter_mut().find(|k| k.time == key.time).ok_or_else(|| bad(SET, "keyframe does not exist"))?;
             k.interp = kind;
+        }
+        for snap in snaps {
+            snap.finish(sequence, ctx.min_duration)?;
         }
         Ok(())
     })?;

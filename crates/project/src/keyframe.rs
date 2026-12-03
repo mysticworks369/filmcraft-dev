@@ -358,8 +358,16 @@ impl Param {
     }
 }
 
+/// Whether the segment leaving `a` toward `b` uses non-linear cubic Bezier easing.
+pub(crate) fn segment_is_eased(a: &Keyframe, b: &Keyframe) -> bool {
+    let out_ease = matches!(a.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseOut);
+    let in_ease = matches!(b.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseIn)
+        || matches!(a.interp, Interpolation::Bezier | Interpolation::ContinuousBezier);
+    out_ease || in_ease
+}
+
 /// Temporal easing for u∈[0,1] between two keyframes (1D cubic Bezier in time/value space).
-fn ease(a: &Keyframe, b: &Keyframe, u: f64) -> f64 {
+pub(crate) fn ease(a: &Keyframe, b: &Keyframe, u: f64) -> f64 {
     let out_ease = matches!(a.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseOut);
     let in_ease = matches!(b.interp, Interpolation::Bezier | Interpolation::AutoBezier | Interpolation::ContinuousBezier | Interpolation::EaseIn)
         || matches!(a.interp, Interpolation::Bezier | Interpolation::ContinuousBezier);

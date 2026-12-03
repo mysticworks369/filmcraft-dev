@@ -3849,7 +3849,10 @@ fn build() -> Vec<CommandSpec> {
                 if bool_p(p, "begin").unwrap_or(false) {
                     s.history.merge_key = None;
                 }
-                let (keyframes, value) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, _, _| {
+                let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+                let (keyframes, value) = s.edit_sequence_as("Change Effect Parameter", merge.as_deref(), |q, ctx, _| {
+                    let is_time_remap = q.find_item(c).is_some_and(|(_, it)| effect_is_time_remap(it, &eff)) && pid == "speed";
+                    let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
                     let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                     let mt = it.effect_time_at(at.unwrap_or_else(|| ph.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
                     let e = match &eff {
@@ -3874,7 +3877,7 @@ fn build() -> Vec<CommandSpec> {
                     if keyframe && def.is_some_and(|d| !d.animatable) {
                         return Err(bad("effects.setParam", format!("`{pid}` cannot be animated")));
                     }
-                    if eff == json!("opacity") || eff == json!("motion") {
+                    if eff == json!("opacity") || eff == json!("motion") || e.effect == "time_remap" {
                         e.enabled = true;
                     }
                     // instances saved before a parameter existed get it from the definition
@@ -3919,6 +3922,9 @@ fn build() -> Vec<CommandSpec> {
                             }
                         }
                     }
+                    if let Some(snap) = remap_snap {
+                        snap.finish(q, ctx.min_duration)?;
+                    }
                     Ok((keyframes, accepted_value))
                 })?;
                 // 0 keyframes: the value is static (`time` was not used)
@@ -3930,7 +3936,10 @@ fn build() -> Vec<CommandSpec> {
             let pid = str_p(p, "param").ok_or_else(|| bad("effects.toggleAnimation", "need `param`"))?.to_string();
             let eff = p.get("effect").cloned().unwrap_or(json!("motion"));
             let ph = s.playhead();
-            s.edit_sequence("Toggle Animation", |q, _, _| {
+            let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+            s.edit_sequence("Toggle Animation", |q, ctx, _| {
+                let is_time_remap = q.find_item(c).is_some_and(|(_, it)| effect_is_time_remap(it, &eff)) && pid == "speed";
+                let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
                 let e = match &eff {
@@ -3948,6 +3957,9 @@ fn build() -> Vec<CommandSpec> {
                     e.params.insert(pid.clone(), filmcraft_project::Param::new(d.default.clone()));
                 }
                 crate::masks::target_param(e, p, &pid).ok_or_else(|| bad("effects.toggleAnimation", "no such param"))?.toggle_animation(mt);
+                if let Some(snap) = remap_snap {
+                    snap.finish(q, ctx.min_duration)?;
+                }
                 Ok(())
             })?;
             Ok(Value::Null)
@@ -3955,10 +3967,16 @@ fn build() -> Vec<CommandSpec> {
         cmd!("effects.toggleEnabled", "Toggle Effect", [], None, r#"{"clip":id,"index":n}"#, has_seq, |s, p| {
             let c = clip_p(p, "clip").ok_or_else(|| bad("effects.toggleEnabled", "need `clip`"))?;
             let idx = u64_p(p, "index").unwrap_or(0) as usize;
-            s.edit_sequence("Toggle Effect", |q, _, _| {
+            let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+            s.edit_sequence("Toggle Effect", |q, ctx, _| {
+                let is_time_remap = q.find_item(c).is_some_and(|(_, it)| it.effects.get(idx).is_some_and(|e| e.effect == "time_remap"));
+                let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 if let Some(e) = it.effects.get_mut(idx) {
                     e.enabled = !e.enabled;
+                }
+                if let Some(snap) = remap_snap {
+                    snap.finish(q, ctx.min_duration)?;
                 }
                 Ok(())
             })?;
@@ -3970,11 +3988,17 @@ fn build() -> Vec<CommandSpec> {
             let frame = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).unwrap_or((1920, 1080));
             let source = s.active_sequence().and_then(|q| q.find_item(c)).and_then(|(_, i)| s.project.source_size(i.item)).unwrap_or(frame);
             let ph = s.playhead();
-            s.edit_sequence("Reset Effect", |q, _, _| {
+            let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+            s.edit_sequence("Reset Effect", |q, ctx, _| {
+                let is_time_remap = q.find_item(c).is_some_and(|(_, it)| it.effects.get(idx).is_some_and(|e| e.effect == "time_remap"));
+                let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
                 if let Some(e) = it.effects.get_mut(idx) {
                     reset_params(e, None, frame, source, mt);
+                }
+                if let Some(snap) = remap_snap {
+                    snap.finish(q, ctx.min_duration)?;
                 }
                 Ok(())
             })?;
@@ -3987,7 +4011,10 @@ fn build() -> Vec<CommandSpec> {
             let frame = s.active_sequence().map(|q| (q.settings.width, q.settings.height)).unwrap_or((1920, 1080));
             let source = s.active_sequence().and_then(|q| q.find_item(c)).and_then(|(_, i)| s.project.source_size(i.item)).unwrap_or(frame);
             let ph = s.playhead();
-            s.edit_sequence("Reset Parameter", |q, _, _| {
+            let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+            s.edit_sequence("Reset Parameter", |q, ctx, _| {
+                let is_time_remap = q.find_item(c).is_some_and(|(_, it)| effect_is_time_remap(it, &eff)) && pid == "speed";
+                let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
                 let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
                 let mt = it.effect_time_at(ph.clamp(it.start, (it.end() - Tick(1)).max(it.start)));
                 let e = match &eff {
@@ -3998,6 +4025,9 @@ fn build() -> Vec<CommandSpec> {
                 .ok_or_else(|| bad("effects.resetParam", "no such effect on clip"))?;
                 if !reset_params(e, Some(&pid), frame, source, mt) {
                     return Err(bad("effects.resetParam", format!("no param `{pid}`")));
+                }
+                if let Some(snap) = remap_snap {
+                    snap.finish(q, ctx.min_duration)?;
                 }
                 Ok(())
             })?;
@@ -4358,7 +4388,10 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
     if bool_p(p, "begin").unwrap_or(false) {
         s.history.merge_key = None;
     }
-    s.edit_sequence_as(label, merge.as_deref(), |q, _, _| {
+    let sync_linked = bool_p(p, "linked").unwrap_or(s.state.linked_selection);
+    s.edit_sequence_as(label, merge.as_deref(), |q, ctx, _| {
+        let is_time_remap = q.find_item(c).is_some_and(|(_, it)| effect_is_time_remap(it, &eff)) && pid == "speed";
+        let remap_snap = is_time_remap.then(|| TimeRemapSnapshot::capture(q, c, sync_linked)).flatten();
         let mut reply = Value::Null;
         let (_, it) = q.find_item_mut(c).ok_or(filmcraft_edit::EditError::NoItem(c))?;
         let mt_now = it.effect_time_at(at.unwrap_or_else(|| playhead.clamp(it.start, (it.end() - Tick(1)).max(it.start))));
@@ -4435,8 +4468,84 @@ fn keyframe_op(s: &mut Session, p: &Value, op: &str) -> Result<Value> {
                 k.interp = interp;
             }
         }
+        if let Some(snap) = remap_snap {
+            snap.finish(q, ctx.min_duration)?;
+        }
         Ok(reply)
     })
+}
+
+fn effect_is_time_remap(it: &filmcraft_project::TrackItem, eff: &Value) -> bool {
+    match eff {
+        Value::Number(n) => it.effects.get(n.as_u64().unwrap_or(0) as usize).is_some_and(|e| e.effect == "time_remap"),
+        Value::String(sid) => sid == "time_remap",
+        _ => false,
+    }
+}
+
+/// Pre-edit snapshot of a clip and its unlocked linked partners so editing `time_remap` updates
+/// non-ripple duration and keeps linked camera audio locked to the picture's speed curve.
+pub(crate) struct TimeRemapSnapshot {
+    clip: ClipId,
+    orig_source_out: Tick,
+    linked_partners: Vec<(ClipId, Tick)>,
+}
+
+impl TimeRemapSnapshot {
+    pub(crate) fn capture(q: &filmcraft_project::Sequence, clip: ClipId, sync_linked: bool) -> Option<Self> {
+        let (tid, it) = q.find_item(clip)?;
+        let orig_source_out = it.source_out();
+        let mut linked_partners = Vec::new();
+        if sync_linked && let Some(link) = it.link {
+            for tr in q.all_tracks() {
+                if tr.id == tid || tr.locked {
+                    continue;
+                }
+                for partner in &tr.items {
+                    if partner.link == Some(link) {
+                        linked_partners.push((partner.id, partner.source_out()));
+                    }
+                }
+            }
+        }
+        Some(Self { clip, orig_source_out, linked_partners })
+    }
+
+    pub(crate) fn finish(self, q: &mut filmcraft_project::Sequence, min_duration: Tick) -> Result<()> {
+        let (remap_eff, active) = match q.find_item(self.clip) {
+            Some((_, it)) => (it.effect("time_remap").cloned(), it.has_time_remap()),
+            None => return Ok(()),
+        };
+        edit::retime_item_non_ripple(q, self.clip, self.orig_source_out, min_duration)?;
+        for (partner_id, partner_orig_out) in self.linked_partners {
+            let is_audio = q.audio_tracks.iter().any(|t| t.item(partner_id).is_some());
+            if let Some((_, partner)) = q.find_item_mut(partner_id) {
+                match (&remap_eff, active) {
+                    (Some(eff), true) => {
+                        if let Some(slot) = partner.effect_mut("time_remap") {
+                            *slot = eff.clone();
+                        } else {
+                            partner.effects.push(eff.clone());
+                        }
+                    }
+                    (Some(eff), false) => {
+                        if is_audio {
+                            partner.effects.retain(|e| e.effect != "time_remap");
+                        } else if let Some(slot) = partner.effect_mut("time_remap") {
+                            *slot = eff.clone();
+                        }
+                    }
+                    (None, _) => {
+                        if is_audio {
+                            partner.effects.retain(|e| e.effect != "time_remap");
+                        }
+                    }
+                }
+            }
+            edit::retime_item_non_ripple(q, partner_id, partner_orig_out, min_duration)?;
+        }
+        Ok(())
+    }
 }
 
 fn in_out_range(s: &Session) -> Result<TimeRange> {

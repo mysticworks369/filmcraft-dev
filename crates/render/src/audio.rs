@@ -184,9 +184,17 @@ fn with_handles(item: &TrackItem, t0: Tick, t1: Tick) -> TrackItem {
     ext.duration = item.duration + head + tail;
     // forward media time is source_in + (t - start)·speed; reversed it counts down from the out
     // point, so the extra head (forward) or tail (reverse) moves source_in back
-    let shift = if item.reverse { tail } else { head };
-    // the speed the clip's audio is read at, so the handles line up with it above the speed cap
-    ext.source_in = item.source_in - Tick((shift.0 as f64 * read_speed(item)).round() as i64);
+    if item.has_time_remap() {
+        ext.source_in = if item.reverse {
+            Tick(item.moving_source_time_at(item.end() + tail).0.saturating_add(1))
+        } else {
+            item.moving_source_time_at(item.start - head)
+        };
+    } else {
+        let shift = if item.reverse { tail } else { head };
+        // the speed the clip's audio is read at, so the handles line up with it above the speed cap
+        ext.source_in = item.source_in - Tick((shift.0 as f64 * read_speed(item)).round() as i64);
+    }
     ext
 }
 
@@ -425,6 +433,12 @@ fn raw_channels(item: &TrackItem, src: SourceAudio, x0: i64, len: usize, sr: u32
     let remixed = crate::remix::read(item, &|m0, len| src(m0, len), a0 - item_s0, n, sr);
     let buf = if remixed.is_some() {
         remixed
+    } else if item.has_time_remap() && item.frame_hold.is_none() {
+        if let Some(stretched) = crate::stretch::applies(item, speed).then(|| crate::stretch::read(item, src, a0, n, sr, w)).flatten() {
+            Some(stretched)
+        } else {
+            read_ramped_varispeed(item, src, a0, n, sr)
+        }
     } else if (speed - 1.0).abs() < 1e-9 && !item.reverse {
         src(src_start_ticks.to_units_floor(sr as i64), n)
     } else if let Some(stretched) = crate::stretch::applies(item, speed).then(|| crate::stretch::read(item, src, a0, n, sr, w)).flatten() {
@@ -483,6 +497,58 @@ fn raw_channels(item: &TrackItem, src: SourceAudio, x0: i64, len: usize, sr: u32
         dst[off..off + m].copy_from_slice(&ch[..m]);
     }
     out
+}
+
+/// Resample a clip with an active Time Remapping curve over timeline samples `[a0, a0 + n)` by
+/// evaluating `item.moving_source_time_f64` every 16 samples (~0.33 ms at 48 kHz) and linearly
+/// interpolating the source sample index within each sub-block.
+fn read_ramped_varispeed(item: &TrackItem, src: SourceAudio, a0: i64, n: usize, sr: u32) -> Option<AudioBuffer> {
+    const SUB_BLOCK: usize = 16;
+    const MAX_RAMP_SPAN: usize = 1 << 24;
+    let ticks_per_sample = filmcraft_time::TICKS_PER_SECOND as f64 / sr.max(1) as f64;
+    let src_sample_at = |x: i64| item.moving_source_time_f64(x as f64 * ticks_per_sample) / ticks_per_sample;
+    let m_start = src_sample_at(a0);
+    let m_end = src_sample_at(a0.saturating_add(n as i64));
+    if !m_start.is_finite() || !m_end.is_finite() {
+        return None;
+    }
+    let lo = m_start.min(m_end);
+    let hi = m_start.max(m_end);
+    let s0 = lo.floor() as i64;
+    let s1 = hi.ceil() as i64 + 2;
+    let max_span = ((n as f64 * MAX_CLIP_SPEED).ceil() as usize + 4).min(MAX_RAMP_SPAN);
+    let span = usize::try_from(s1.saturating_sub(s0).max(2)).unwrap_or(max_span).min(max_span);
+    let raw = src(s0, span)?;
+    let mut b = AudioBuffer::silence(sr, raw.channel_count(), n);
+    let s0_f = s0 as f64;
+    let mut positions = Vec::with_capacity(n);
+    let mut idx = 0usize;
+    let mut p0 = m_start;
+    while idx < n {
+        let next = (idx + SUB_BLOCK).min(n);
+        let p1 = if next == n { m_end } else { src_sample_at(a0.saturating_add(next as i64)) };
+        let step_len = (next - idx) as f64;
+        for j in 0..(next - idx) {
+            let frac = j as f64 / step_len;
+            positions.push((p0 + (p1 - p0) * frac) - s0_f);
+        }
+        idx = next;
+        p0 = p1;
+    }
+    for (c, ch) in raw.channels.iter().enumerate() {
+        let dst = &mut b.channels[c];
+        for (out_s, &pos) in dst.iter_mut().zip(&positions) {
+            if pos < 0.0 || !pos.is_finite() {
+                continue;
+            }
+            let i0 = pos.floor() as usize;
+            let fr = (pos - i0 as f64) as f32;
+            let a = ch.get(i0).copied().unwrap_or(0.0);
+            let bb = ch.get(i0 + 1).copied().unwrap_or(a);
+            *out_s = a + (bb - a) * fr;
+        }
+    }
+    Some(b)
 }
 
 /// The source channels (of `available`) a clip plays on a track of `w` channels (2 or 6), as

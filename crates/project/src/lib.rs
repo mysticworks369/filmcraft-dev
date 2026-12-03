@@ -26,6 +26,7 @@ pub mod mixer;
 pub mod multicam;
 pub mod narration;
 pub mod script;
+pub mod time_remap;
 pub mod transcript;
 pub mod vtransition;
 

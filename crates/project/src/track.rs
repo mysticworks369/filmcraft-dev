@@ -2,8 +2,8 @@ use super::HexColor;
 use super::label::Label;
 use super::sequence::bounded_time_range;
 use super::{
-    ClipId, Deserialize, EffectInstance, EssentialSound, GraphicMeta, ItemId, MarkerId, MixerStrip, MulticamSel, ParamValue, Serialize, Tick, TimeRange,
-    TrackId, TransitionId, graphic, mask,
+    ClipId, Deserialize, EffectInstance, EssentialSound, GraphicMeta, ItemId, MarkerId, MixerStrip, MulticamSel, Param, ParamValue, Serialize, Tick, TimeRange,
+    TrackId, TransitionId, graphic, mask, time_remap,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +190,34 @@ impl TrackItem {
     pub fn range(&self) -> TimeRange {
         TimeRange::new(self.start, self.duration)
     }
-    /// Media time displayed at timeline time `t` (ignores time remapping keyframes).
+    /// Active `time_remap` speed parameter when Time Remapping is enabled and either keyframed or
+    /// set to a speed other than 100%.
+    pub fn time_remap_param(&self) -> Option<&Param> {
+        let eff = self.effect("time_remap").filter(|e| e.enabled)?;
+        let p = eff.param("speed")?;
+        if p.is_animated() {
+            return Some(p);
+        }
+        let v = p.value.as_f64().unwrap_or(100.0);
+        (v.is_finite() && (v - 100.0).abs() >= 1e-6).then_some(p)
+    }
+    /// Whether this item has an active Time Remapping speed curve or non-100% remap speed.
+    pub fn has_time_remap(&self) -> bool {
+        self.time_remap_param().is_some()
+    }
+    /// Instantaneous playback speed factor (1.0 = 100%, always positive) at media time `m`.
+    pub fn speed_at_media(&self, m: Tick) -> f64 {
+        if let Some(p) = self.time_remap_param() {
+            time_remap::speed_at_media_f64(p, self.speed, m.0 as f64)
+        } else {
+            self.speed.abs().max(1e-6)
+        }
+    }
+    /// Instantaneous playback speed factor (1.0 = 100%, always positive) at timeline time `t`.
+    pub fn speed_at(&self, t: Tick) -> f64 {
+        self.speed_at_media(self.moving_source_time_at(t))
+    }
+    /// Media time displayed at timeline time `t`.
     pub fn source_time_at(&self, t: Tick) -> Tick {
         if let Some(h) = self.frame_hold {
             return h;
@@ -208,6 +235,16 @@ impl TrackItem {
     }
     /// Media time at timeline time `t` ignoring any frame hold.
     pub fn moving_source_time_at(&self, t: Tick) -> Tick {
+        if let Some(p) = self.time_remap_param() {
+            let rel = (t - self.start).0 as f64;
+            if self.reverse {
+                let rev_rel = (self.duration.0 as f64) - rel;
+                let m = time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, rev_rel);
+                return Tick(time_remap::f64_to_tick(m).0.saturating_sub(1));
+            }
+            let m = time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, rel);
+            return time_remap::f64_to_tick(m);
+        }
         let rel = t - self.start;
         let scaled = Tick((rel.0 as f64 * self.speed.abs()).round() as i64);
         if self.reverse {
@@ -216,8 +253,62 @@ impl TrackItem {
             self.source_in + scaled
         }
     }
+    /// Floating-point media tick at floating-point timeline tick `t_ticks`, ignoring frame holds.
+    /// Used for sample-accurate audio resampling through speed ramps.
+    pub fn moving_source_time_f64(&self, t_ticks: f64) -> f64 {
+        let rel = t_ticks - self.start.0 as f64;
+        if let Some(p) = self.time_remap_param() {
+            if self.reverse {
+                let rev_rel = self.duration.0 as f64 - rel;
+                return time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, rev_rel) - 1.0;
+            }
+            return time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, rel);
+        }
+        let s = self.speed.abs();
+        if self.reverse {
+            self.source_in.0 as f64 + (self.duration.0 as f64 - rel) * s - 1.0
+        } else {
+            self.source_in.0 as f64 + rel * s
+        }
+    }
+    /// Timeline time at which the clip displays media time `m` (inverse of [`Self::moving_source_time_at`]).
+    pub fn timeline_time_of(&self, m: Tick) -> Tick {
+        if let Some(p) = self.time_remap_param() {
+            if self.reverse {
+                let dt = time_remap::timeline_delta_f64(p, self.speed, self.source_in.0 as f64, m.0.saturating_add(1) as f64);
+                return Tick(self.start.0.saturating_add(self.duration.0).saturating_sub(time_remap::f64_to_tick(dt).0));
+            }
+            let dt = time_remap::timeline_delta_f64(p, self.speed, self.source_in.0 as f64, m.0 as f64);
+            return Tick(self.start.0.saturating_add(time_remap::f64_to_tick(dt).0));
+        }
+        let rel = if self.reverse {
+            self.source_out().0.saturating_sub(1).saturating_sub(m.0)
+        } else {
+            m.0.saturating_sub(self.source_in.0)
+        };
+        let speed = self.speed.abs().max(1e-6);
+        let dt = rel as f64 / speed;
+        Tick(self.start.0.saturating_add(time_remap::f64_to_tick(dt).0))
+    }
+    /// Timeline duration required to play media from `source_in` to `source_out` under this clip's
+    /// speed and time-remapping curve.
+    pub fn duration_for_source_span(&self, source_in: Tick, source_out: Tick) -> Tick {
+        if source_out <= source_in {
+            return Tick::ZERO;
+        }
+        let dt = if let Some(p) = self.time_remap_param() {
+            time_remap::timeline_delta_f64(p, self.speed, source_in.0 as f64, source_out.0 as f64)
+        } else {
+            (source_out - source_in).0 as f64 / self.speed.abs().max(1e-6)
+        };
+        time_remap::f64_to_tick(dt).max(Tick(1))
+    }
     /// Media time consumed by the item (the source out point).
     pub fn source_out(&self) -> Tick {
+        if let Some(p) = self.time_remap_param() {
+            let m = time_remap::media_at_timeline_delta_f64(p, self.speed, self.source_in.0 as f64, self.duration.0 as f64);
+            return time_remap::f64_to_tick(m);
+        }
         self.source_in + Tick((self.duration.0 as f64 * self.speed.abs()).round() as i64)
     }
     pub fn effect(&self, id: &str) -> Option<&EffectInstance> {
