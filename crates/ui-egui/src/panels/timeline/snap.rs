@@ -138,6 +138,7 @@ pub fn hit_json(app: &FilmcraftApp, pos: Pos2, mods: egui::Modifiers) -> Value {
     );
     let kind = match grab {
         Grab::Edge { kind, .. } => json!(kind.name()),
+        Grab::Marker { .. } => json!("marker"),
         Grab::Fade { edge, .. } => json!(if edge == filmcraft_edit::Edge::In { "fadeIn" } else { "fadeOut" }),
         Grab::Volume { .. } => json!("volume"),
         Grab::VideoLane { lane, .. } => match lane {
