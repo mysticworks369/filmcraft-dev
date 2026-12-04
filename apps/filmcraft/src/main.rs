@@ -55,6 +55,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+fn bundle_resource(name: &str) -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    [dir.join("..").join("Resources").join(name), dir.join(name)].into_iter().find(|candidate| candidate.is_file())
+}
+
 /// Print `text` (stdout, or stderr for an error). A Windows release build has no console
 /// (`windows_subsystem = "windows"`), so there it is also shown in a message box: otherwise `--help`
 /// would print nothing and a bad option would quit without a word.
@@ -243,6 +249,17 @@ fn main() -> eframe::Result {
     if !nightly && let Err(e) = args::resolve_control(&mut launch) {
         tell(&format!("filmcraft: {e}\n\n{}", args::USAGE), true);
         std::process::exit(2);
+    }
+    if !nightly
+        && launch.data_dir.is_none()
+        && std::env::var_os("FILMCRAFT_DATA_DIR").is_none()
+        && let Some(marker) = bundle_resource("dev-profile.txt")
+        && let Ok(folder) = std::fs::read_to_string(marker)
+        && let Some(name) = Some(folder.trim()).filter(|s| !s.is_empty())
+        && let Some(base) = default_data_dir()
+        && let Some(parent) = base.parent()
+    {
+        let _ = filmcraft_engine::autosave::set_data_dir_override(parent.join(name));
     }
     let data_root = launch.data_dir.clone().or_else(default_data_dir);
     let log_dir = data_root.as_ref().map(|d| d.join("Logs"));
@@ -466,7 +483,9 @@ fn native_options(agent: bool) -> eframe::NativeOptions {
         include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.filmcraft.png"),
         include_bytes!("../../../assets/app-icon/filmcraft-nightly.png"),
     );
-    let png = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 { nightly } else { stable };
+    let custom_icon = bundle_resource("app-icon.png").and_then(|p| std::fs::read(p).ok());
+    let default_png = if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 { nightly } else { stable };
+    let png = custom_icon.as_deref().unwrap_or(default_png);
     let defaults = craft::behavior::placement::Defaults::new([1600.0, 980.0], [900.0, 560.0]);
     let mut spec = craft::ui::shell::app::AppSpec::new(filmcraft_ui_egui::os_window::app_id(), filmcraft_ui_egui::os_window::name(), defaults)
         .frame(frame_decision())
