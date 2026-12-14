@@ -121,6 +121,29 @@ fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_sav
     d.ok("ui.click", json!({"id": "storyboard.filterPicks"}));
     d.frames(3);
 
+    // 4b. Photo (Camera) and Video (Film) filter toggles: both on by default, toggle either independently.
+    assert!(d.app().ui.storyboard.show_images && d.app().ui.storyboard.show_videos);
+    // Turn off Photos -> still `item_3a` hides, video `demo_video` stays visible.
+    d.ok("ui.click", json!({"id": "storyboard.filterImages"}));
+    d.frames(3);
+    assert!(!d.app().ui.storyboard.show_images && d.app().ui.storyboard.show_videos);
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", item_3a.0)).is_none(), "stills hidden when Photos filter is off");
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", demo_video.0)).is_some(), "videos stay visible when Photos filter is off");
+    // Click the sole remaining lit filter (Video) -> resets both filters back on.
+    d.ok("ui.click", json!({"id": "storyboard.filterVideos"}));
+    d.frames(3);
+    assert!(d.app().ui.storyboard.show_images && d.app().ui.storyboard.show_videos);
+    // Turn off Videos -> only stills remain visible.
+    d.ok("ui.click", json!({"id": "storyboard.filterVideos"}));
+    d.frames(3);
+    assert!(d.app().ui.storyboard.show_images && !d.app().ui.storyboard.show_videos);
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", item_3a.0)).is_some(), "stills stay visible when Videos filter is off");
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", demo_video.0)).is_none(), "videos hidden when Videos filter is off");
+    // Turn Videos back on for the drag step.
+    d.ok("ui.click", json!({"id": "storyboard.filterVideos"}));
+    d.frames(3);
+    assert!(d.app().ui.storyboard.show_images && d.app().ui.storyboard.show_videos);
+
     // 5. Drag take straight onto Timeline (V1, past existing clips).
     let before_clips: usize = d.app().session.active_sequence().unwrap().all_tracks().map(|t| t.items.len()).sum();
     let card = d.rect(&format!("storyboard.take.3.{}", item_3a.0));
