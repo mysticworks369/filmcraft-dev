@@ -76,6 +76,7 @@ pub mod source_monitor;
 pub mod speech_models;
 pub mod stabilizer;
 pub mod still_migration;
+pub mod storyboard;
 pub mod sync;
 pub mod transcript;
 pub mod transcript_cache;
