@@ -44,10 +44,11 @@ pub enum PanelKind {
     ReferenceMonitor,
     Timecode,
     ProjectNotes,
+    Storyboard,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 30] = [
+    pub const ALL: [PanelKind; 31] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -78,6 +79,7 @@ impl PanelKind {
         PanelKind::ReferenceMonitor,
         PanelKind::Timecode,
         PanelKind::ProjectNotes,
+        PanelKind::Storyboard,
     ];
     pub fn title(self) -> &'static str {
         display_name(self.context_name())
@@ -115,6 +117,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
+            PanelKind::Storyboard => "AI Storyboard",
         }
     }
     pub fn is_timeline(self) -> bool {
@@ -130,6 +133,9 @@ impl PanelKind {
         }
         if n == "videoscopes" || n == "lumetriscopes" {
             return Some(PanelKind::LumetriScopes);
+        }
+        if n == "aistoryboard" || n == "storyboard" {
+            return Some(PanelKind::Storyboard);
         }
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace(' ', "") == n)
     }
@@ -708,7 +714,7 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 tabs(&[Source, EffectControls, AudioClipMixer, Metadata, LumetriScopes, Text], 0),
                 hsplit(Ratio(0.6), tabs(&[Program], 0), tabs(&[LumetriColor, EssentialGraphics, EssentialSound, TextToSpeech, Properties, AudioTrackMixer], 0)),
             ),
-            hsplit(Ratio(0.26), tabs(&[Project, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
+            hsplit(Ratio(0.26), tabs(&[Project, Storyboard, MediaBrowser, Libraries, Info, Effects, Markers, History], 0), bottom_editing()),
         ),
         // Editing (default), Learning, Review — Premiere 26 factory layout:
         // top: Source group | Program | Properties; bottom: Project group | Tools | Timeline | Meters.

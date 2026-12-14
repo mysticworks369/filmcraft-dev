@@ -625,6 +625,9 @@ pub struct UiState {
     /// Script panel: selected document, lined rows, take and in-progress text edits.
     #[serde(default)]
     pub script: crate::panels::script::ScriptUi,
+    /// AI Storyboard panel: thumbnail scale, picks-only filter, and transient selection/editing state.
+    #[serde(default)]
+    pub storyboard: crate::panels::storyboard::StoryboardUi,
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
@@ -1159,6 +1162,7 @@ impl Default for UiState {
             export: Default::default(),
             text_tab: captions_tab(),
             script: Default::default(),
+            storyboard: Default::default(),
             caption_search: String::new(),
             transcript_sel: None,
             transcript_search: String::new(),

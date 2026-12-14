@@ -76,6 +76,7 @@ mod source_drag_ui;
 mod source_playback_ui;
 mod speed_lane_ui;
 mod status_bar_ui;
+mod storyboard_ui;
 mod support;
 mod timecode_ui;
 mod timeline_drop_ui;

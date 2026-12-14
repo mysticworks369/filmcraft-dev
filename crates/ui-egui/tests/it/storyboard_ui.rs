@@ -1,0 +1,162 @@
+//! End-to-end headless UI tests for the AI Storyboard panel (`Window ▸ AI Storyboard`),
+//! driven over the control channel (`docs/control-protocol.md`).
+
+use crate::support::{Drive, Launch, builder, demo_session, driver};
+use filmcraft_project::{BinEntry, ItemId};
+use filmcraft_ui_egui::FilmcraftApp;
+use filmcraft_ui_egui::dock::{LayoutExt, PanelKind};
+use serde_json::json;
+
+driver!(Driver);
+
+impl Driver {
+    fn app(&self) -> &FilmcraftApp {
+        self.harness.state()
+    }
+
+    fn rect(&mut self, id: &str) -> [f64; 4] {
+        self.frames(3);
+        self.element_rect(id).unwrap_or_else(|| panic!("no element {id}"))
+    }
+}
+
+fn write_test_png(path: &std::path::Path) {
+    // Minimal 1x1 valid PNG bytes (standard CRC-verified image).
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08,
+        0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00,
+        0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(path, PNG_1X1).unwrap();
+}
+
+#[test]
+fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_save() {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 1000.0)));
+    let dir = std::env::temp_dir().join(format!("fc-storyboard-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img1 = dir.join("beat1_hook_v1.png");
+    let img2 = dir.join("beat3_box_v1.png");
+    write_test_png(&img1);
+    write_test_png(&img2);
+
+    // 1. Open AI Storyboard panel via control bridge.
+    d.ok("ui.panel.show", json!({"panel": "AI Storyboard"}));
+    d.frames(3);
+    assert!(d.app().ui.dock.is_visible(PanelKind::Storyboard), "AI Storyboard panel is visible");
+
+    // Pick an existing video media item from the demo project to attach as a second take on Beat 3.
+    let demo_video = d.app().session.project.items.values().find(|it| it.has_video() && it.as_media().is_some()).expect("demo video item").id;
+
+    // 2. Feed beats out-of-order via `storyboard.addTake`: Beat 3 first, then Beat 1 -> sorted 1 then 3.
+    let r3a = d.exec("storyboard.addTake", json!({"beat": 3, "label": "She opens the box", "path": img2.to_string_lossy()}));
+    assert_eq!(r3a["bin"], "Storyboard/Images");
+    let item_3a = ItemId(r3a["item"].as_u64().unwrap());
+
+    let r3b = d.exec("storyboard.addTake", json!({"beat": 3, "item": demo_video.0}));
+    assert_eq!(r3b["takeCount"], 2);
+
+    let r1 = d.exec("storyboard.addTake", json!({"beat": 1, "label": "Opening hook", "path": img1.to_string_lossy()}));
+    let item_1 = ItemId(r1["item"].as_u64().unwrap());
+    d.frames(4);
+
+    // Verify Project panel bin structure: Storyboard / Images contains both imported stills.
+    let sb_bin = d
+        .app()
+        .session
+        .project
+        .root
+        .children
+        .iter()
+        .find_map(|c| match c {
+            BinEntry::Bin(b) if b.name == "Storyboard" => Some(b),
+            _ => None,
+        })
+        .expect("Storyboard bin created");
+    let images_bin = sb_bin
+        .children
+        .iter()
+        .find_map(|c| match c {
+            BinEntry::Bin(b) if b.name == "Images" => Some(b),
+            _ => None,
+        })
+        .expect("Images sub-bin created");
+    let mut image_ids = Vec::new();
+    images_bin.all_items(&mut image_ids);
+    assert!(image_ids.contains(&item_1) && image_ids.contains(&item_3a));
+
+    // Verify story order (Beat 1 above Beat 3) and newest-on-right (item_3b right of item_3a).
+    let b1_r = d.rect("storyboard.beat.1");
+    let b3_r = d.rect("storyboard.beat.3");
+    assert!(b1_r[1] < b3_r[1], "Beat 1 appears above Beat 3: {b1_r:?} vs {b3_r:?}");
+    let t3a_r = d.rect(&format!("storyboard.take.3.{}", item_3a.0));
+    let t3b_r = d.rect(&format!("storyboard.take.3.{}", demo_video.0));
+    assert!(t3a_r[0] < t3b_r[0], "newest take appears to the right: {t3a_r:?} vs {t3b_r:?}");
+
+    // 3. Click a take card -> opens in Source Monitor and clears its "new" dot.
+    assert!(d.element_rect(&format!("storyboard.take.3.{}.new", item_3a.0)).is_some(), "new dot visible before click");
+    d.ok("ui.click", json!({"x": t3a_r[0] + t3a_r[2] * 0.5, "y": t3a_r[1] + t3a_r[3] * 0.65}));
+    d.frames(3);
+    assert_eq!(d.app().session.state.source_item, Some(item_3a), "clicking thumbnail opens it in Source Monitor");
+    assert!(d.element_rect(&format!("storyboard.take.3.{}.new", item_3a.0)).is_none(), "clicking clears the new dot");
+
+    // 4. Exclusive single star per beat + Picks-only filter.
+    d.ok("ui.click", json!({"id": format!("storyboard.take.3.{}.star", item_3a.0)}));
+    d.frames(3);
+    assert_eq!(d.app().session.project.storyboard.find_by_number(3).unwrap().starred_item(), Some(item_3a));
+
+    d.ok("ui.click", json!({"id": format!("storyboard.take.3.{}.star", demo_video.0)}));
+    d.frames(3);
+    assert_eq!(
+        d.app().session.project.storyboard.find_by_number(3).unwrap().starred_item(),
+        Some(demo_video),
+        "starring a new take replaces the previous star on that beat"
+    );
+
+    d.ok("ui.click", json!({"id": "storyboard.filterPicks"}));
+    d.frames(3);
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", demo_video.0)).is_some(), "starred pick stays visible");
+    assert!(d.element_rect(&format!("storyboard.take.3.{}", item_3a.0)).is_none(), "unstarred take hidden in Picks-only mode");
+    d.ok("ui.click", json!({"id": "storyboard.filterPicks"}));
+    d.frames(3);
+
+    // 5. Drag take straight onto Timeline (V1, past existing clips).
+    let before_clips: usize = d.app().session.active_sequence().unwrap().all_tracks().map(|t| t.items.len()).sum();
+    let card = d.rect(&format!("storyboard.take.3.{}", item_3a.0));
+    let tl = d.app().tl.layout.clone().expect("timeline layout");
+    let v1 = tl.rows.iter().find(|r| r.kind == filmcraft_project::TrackKind::Video && r.index == 0).expect("V1 row");
+    let drop_x = (v1.rect.max.x - 40.0).max(v1.rect.min.x + 20.0);
+    let drop_y = v1.rect.center().y;
+    d.ok(
+        "ui.drag",
+        json!({
+            "from": {"x": card[0] + card[2] * 0.5, "y": card[1] + card[3] * 0.5},
+            "to": {"x": drop_x, "y": drop_y},
+            "steps": 8
+        }),
+    );
+    d.frames(4);
+    let after_clips: usize = d.app().session.active_sequence().unwrap().all_tracks().map(|t| t.items.len()).sum();
+    assert!(after_clips > before_clips, "dragging storyboard take onto Timeline placed a clip ({before_clips} -> {after_clips})");
+    assert!(
+        d.app().session.active_sequence().unwrap().video_tracks[0].items.iter().any(|c| c.item == item_3a),
+        "placed clip references the dragged storyboard media item"
+    );
+
+    // 6. Close AI Storyboard -> timeline clip and project media remain completely intact.
+    d.ok("ui.panel.close", json!({"panel": "AI Storyboard"}));
+    d.frames(3);
+    assert!(!d.app().ui.dock.is_visible(PanelKind::Storyboard));
+    assert!(d.app().session.project.item(item_3a).is_some());
+    assert!(d.app().session.active_sequence().unwrap().video_tracks[0].items.iter().any(|c| c.item == item_3a));
+
+    // 7. Save and reload .fcproj -> storyboard beats, labels, stars, and seen states persist.
+    let proj_path = dir.join("storyboard.fcproj");
+    d.exec("file.save", json!({"path": proj_path.to_string_lossy()}));
+    let mut reopened = filmcraft_engine::Session::default();
+    reopened.execute("file.open", json!({"path": proj_path.to_string_lossy()})).unwrap();
+    assert_eq!(reopened.project.storyboard, d.app().session.project.storyboard);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

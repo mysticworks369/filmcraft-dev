@@ -550,4 +550,29 @@ mod tests {
         let e = migrate_with(&[a, fail], serde_json::json!({}), 1).unwrap_err();
         assert!(matches!(e, FormatError::Migration { from: 2, .. }), "{e}");
     }
+
+    #[test]
+    fn storyboard_round_trip_and_missing_field_compat() {
+        use filmcraft_project::{BeatId, ItemId, StoryboardBeat, StoryboardTake};
+        let mut p = Project::new("Reel");
+        let b1 = BeatId(p.alloc_id());
+        let b2 = BeatId(p.alloc_id());
+        p.storyboard.beats.push(StoryboardBeat {
+            id: b1,
+            number: 1,
+            label: "Hook".into(),
+            takes: vec![StoryboardTake { item: ItemId(100), unseen: false, starred: true }, StoryboardTake { item: ItemId(101), unseen: true, starred: false }],
+        });
+        p.storyboard.beats.push(StoryboardBeat { id: b2, number: 3, label: "She opens the box".into(), takes: vec![] });
+        let bytes = encode(&p, false);
+        let loaded = decode(&bytes).unwrap();
+        assert_eq!(loaded.project.storyboard, p.storyboard);
+        assert!(loaded.project.next_id > 101, "max_id covers storyboard take item ids");
+
+        // Older .fcproj without a `storyboard` key loads cleanly with an empty board.
+        let mut raw: Value = serde_json::from_slice(&bytes).unwrap();
+        raw["project"].as_object_mut().unwrap().remove("storyboard");
+        let compat = decode(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(compat.project.storyboard.is_empty());
+    }
 }
