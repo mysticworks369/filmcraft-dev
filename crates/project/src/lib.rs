@@ -26,6 +26,7 @@ pub mod mixer;
 pub mod multicam;
 pub mod narration;
 pub mod script;
+pub mod storyboard;
 pub mod time_remap;
 pub mod transcript;
 pub mod vtransition;
@@ -51,6 +52,7 @@ pub use script::{
     ScriptColor, ScriptDocument, ScriptElement, ScriptLine, ScriptLineColor, ScriptLineId, ScriptMark, ScriptMarkId, ScriptSlate, ScriptSlateId, ScriptTake,
     ScriptTakeId,
 };
+pub use storyboard::{Storyboard, StoryboardBeat, StoryboardTake};
 pub use transcript::{Speaker, Transcript, Word};
 
 macro_rules! id_type {
@@ -89,6 +91,7 @@ id_type!(TrackId);
 id_type!(ClipId);
 id_type!(TransitionId);
 id_type!(MarkerId);
+id_type!(BeatId);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -127,6 +130,9 @@ pub struct Project {
     /// instructions for whoever opens it next, frame numbers and the like. Schema v15.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// AI Storyboard (Window ▸ AI Storyboard): ordered story beats referencing project media takes.
+    #[serde(default, skip_serializing_if = "Storyboard::is_empty")]
+    pub storyboard: Storyboard,
 }
 
 impl Default for Project {
@@ -156,6 +162,7 @@ impl Project {
             source_graphics: BTreeMap::new(),
             narrations: BTreeMap::new(),
             notes: String::new(),
+            storyboard: Storyboard::default(),
         }
     }
 
@@ -183,6 +190,10 @@ impl Project {
             }
         }
         self.search_bins.iter().for_each(|b| see(b.id.0));
+        for beat in &self.storyboard.beats {
+            see(beat.id.0);
+            beat.takes.iter().for_each(|t| see(t.item.0));
+        }
         // deleting an item leaves these entries behind: a new item taking that id would inherit them
         self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
         // `lut.import` names LUTs `lut<id>`

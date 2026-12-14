@@ -4251,6 +4251,7 @@ fn build() -> Vec<CommandSpec> {
                     pr.items.remove(i);
                     pr.root.remove_item(*i);
                 }
+                crate::storyboard::prune_deleted(pr);
                 let invalid_take_sources: std::collections::HashSet<ItemId> = pr
                     .items
                     .values()
@@ -4398,6 +4399,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::media_browser::commands());
     v.extend(crate::paste_media::commands());
     v.extend(crate::script_commands::commands());
+    v.extend(crate::storyboard::commands());
     // Edit ▸ Label ▸ <colour>, Paste Attributes, subclips, Video / Audio Options, Replace With Clip…
     // and their menu order
     crate::clip_ops::apply_layout(&mut v);

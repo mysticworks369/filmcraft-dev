@@ -61,6 +61,7 @@ pub mod shortcuts;
 pub mod slip;
 pub mod source_monitor;
 pub mod still_migration;
+pub mod storyboard;
 pub mod sync;
 pub mod transcript;
 pub mod trim;
