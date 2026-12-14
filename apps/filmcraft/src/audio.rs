@@ -398,7 +398,26 @@ fn render(fill: &Mutex<Fill>, buf: &mut [f32], channels: usize, played: &AtomicU
         }
         return;
     }
+    if sanitize_f32_samples(buf) && !health.reported.swap(true, Ordering::SeqCst) {
+        eprintln!("filmcraft: silenced non-finite audio sample(s) in playback output");
+    }
     played.fetch_add((buf.len() / channels.max(1)) as u64, Ordering::SeqCst);
+}
+
+/// Replace non-finite samples with silence and clamp finite samples to `[-1.0, 1.0]` so an
+/// upstream `NaN`, `Inf`, or runaway gain spike cannot blow out speakers or wedge CoreAudio's
+/// floating-point output unit. Returns `true` if any non-finite sample was caught.
+fn sanitize_f32_samples(buf: &mut [f32]) -> bool {
+    let mut non_finite = false;
+    for s in buf {
+        if s.is_finite() {
+            *s = s.clamp(-1.0, 1.0);
+        } else {
+            *s = 0.0;
+            non_finite = true;
+        }
+    }
+    non_finite
 }
 
 fn stream_error(health: &Health, e: cpal::StreamError) {
@@ -679,6 +698,17 @@ mod tests {
         assert!(!needs_rate_search(44_100, 0), "0 is the device default");
         assert!(needs_rate_search(48_000, 44_100), "another rate has to be searched for");
         assert!(needs_rate_search(48_000, 96_000));
+    }
+
+    #[test]
+    fn f32_sanitizer_zeroes_non_finite_and_clamps_spikes() {
+        let mut clean = [-0.75, 0.0, 0.5, 1.0, -1.0];
+        assert!(!sanitize_f32_samples(&mut clean));
+        assert_eq!(clean, [-0.75, 0.0, 0.5, 1.0, -1.0]);
+
+        let mut bad = [-2.5, 3.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        assert!(sanitize_f32_samples(&mut bad));
+        assert_eq!(bad, [-1.0, 1.0, 0.0, 0.0, 0.0, 0.25]);
     }
 
     #[test]

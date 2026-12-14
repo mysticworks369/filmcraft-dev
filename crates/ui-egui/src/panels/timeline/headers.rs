@@ -169,32 +169,7 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
         // resize this track's height by dragging its outer line: the top edge for a video track
         // (video stacks upward from the divider) or the bottom edge for an audio track.
         // Holding Shift scales all tracks together while preserving custom relative heights.
-        let header_column = Rect::from_min_max(pos2(hrect.min.x, clip_rect.min.y), pos2(hrect.max.x, clip_rect.max.y));
-        let top_video = r.kind == TrackKind::Video && r.index + 1 == seq.video_tracks.len();
-        let edge = if r.kind == TrackKind::Video {
-            Rect::from_min_max(pos2(hrect.min.x, hrect.min.y - 2.0), pos2(hrect.max.x, hrect.min.y + 3.0)).intersect(header_column)
-        } else {
-            Rect::from_min_max(pos2(hrect.min.x, hrect.max.y - 3.0), pos2(hrect.max.x, hrect.max.y + 2.0)).intersect(header_column)
-        };
-        if edge.height() > 0.0 {
-            app.auto.add(&format!("timeline.track.{label}.resize"), edge, "Drag to change the track height");
-            if top_video {
-                app.auto.add(&format!("timeline.track.{label}.resizeTop"), edge, "Drag to change the track height");
-            }
-            let eresp = ui.interact(edge, ui.make_persistent_id(("trackh", r.track.0)), Sense::drag());
-            if eresp.hovered() || eresp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
-            }
-            if eresp.dragged() {
-                let d = eresp.drag_delta().y * if r.kind == TrackKind::Video { -1.0 } else { 1.0 };
-                if ui.input(|i| i.modifiers.shift) {
-                    super::scrollbars::scale_all_tracks_by(app, d);
-                } else {
-                    let cur = app.ui.timeline.track_height(r.track, r.kind);
-                    app.ui.timeline.set_track_height(r.track, (cur + d).clamp(22.0, 220.0));
-                }
-            }
-        }
+        handle_track_resize(app, ui, seq, r, hrect, clip_rect, &label);
         let body_max_x = if hrect.height() >= 40.0 { (hrect.max.x - 68.0).max(hrect.min.x + 92.0) } else { hrect.max.x };
         let resp = ui.interact(
             Rect::from_min_max(pos2(hrect.min.x + 90.0, hrect.min.y + 26.0), pos2(body_max_x, hrect.max.y)).intersect(visible),
@@ -216,6 +191,49 @@ pub(super) fn draw_headers(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequ
     run_track_menu(app, ui, header_menu);
     if let Some(a) = vo_action {
         crate::panels::voiceover::run(app, &ui.ctx().clone(), a);
+    }
+}
+
+/// Drag the outer edge of one track header to resize that track (or Shift+Drag to scale all
+/// tracks together). Auto-advances `a_scroll`/`v_scroll` when expanding an outer edge near the
+/// pane boundary so the bottom audio track (A6–A8) never clips behind the Mix bar while growing.
+fn handle_track_resize(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, r: &Row, hrect: Rect, clip_rect: Rect, label: &str) {
+    let header_column = Rect::from_min_max(pos2(hrect.min.x, clip_rect.min.y), pos2(hrect.max.x, clip_rect.max.y));
+    let top_video = r.kind == TrackKind::Video && r.index + 1 == seq.video_tracks.len();
+    let edge = if r.kind == TrackKind::Video {
+        Rect::from_min_max(pos2(hrect.min.x, hrect.min.y - 2.0), pos2(hrect.max.x, hrect.min.y + 3.0)).intersect(header_column)
+    } else {
+        Rect::from_min_max(pos2(hrect.min.x, hrect.max.y - 3.0), pos2(hrect.max.x, hrect.max.y + 2.0)).intersect(header_column)
+    };
+    if edge.height() <= 0.0 {
+        return;
+    }
+    app.auto.add(&format!("timeline.track.{label}.resize"), edge, "Drag to change the track height");
+    if top_video {
+        app.auto.add(&format!("timeline.track.{label}.resizeTop"), edge, "Drag to change the track height");
+    }
+    let eresp = ui.interact(edge, ui.make_persistent_id(("trackh", r.track.0)), Sense::drag());
+    if eresp.hovered() || eresp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+    }
+    if !eresp.dragged() {
+        return;
+    }
+    let d = eresp.drag_delta().y * if r.kind == TrackKind::Video { -1.0 } else { 1.0 };
+    if ui.input(|i| i.modifiers.shift) {
+        super::scrollbars::scale_all_tracks_by(app, d);
+        return;
+    }
+    let cur = app.ui.timeline.track_height(r.track, r.kind);
+    let next = (cur + d).clamp(22.0, 220.0);
+    let grew = next - cur;
+    app.ui.timeline.set_track_height(r.track, next);
+    if grew > 0.0 {
+        if r.kind == TrackKind::Audio && hrect.max.y + grew > clip_rect.max.y - 24.0 {
+            app.ui.timeline.a_scroll += grew;
+        } else if r.kind == TrackKind::Video && hrect.min.y - grew < clip_rect.min.y + 24.0 {
+            app.ui.timeline.v_scroll += grew;
+        }
     }
 }
 

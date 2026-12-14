@@ -364,3 +364,43 @@ fn ripple_gap_shortcut_matrix() {
     assert_eq!(*dn.harness.state().session.project, *before_narrow);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// On macOS keyboards the physical "delete" key sends `Backspace`, so `Shift+Backspace` in the
+/// Timeline must trigger Ripple Delete for both selected clips and selected gaps.
+#[test]
+fn shift_backspace_ripple_deletes_selected_clip_and_gap() {
+    let (mut d, a, b) = Driver::two_clips_at(78);
+    let f30 = d.frame(30);
+    let f48 = d.frame(48);
+    let b_before = d.start(b);
+
+    // 1. Selected gap + Shift+Backspace closes the 30-frame gap.
+    let before_gap = d.harness.state().session.project.clone();
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.click_between(a, b, "left");
+    assert!(d.gap().is_object());
+    d.ok("ui.key", json!({"key": "Shift+Backspace"}));
+    d.frames(3);
+    assert_eq!(d.start(b), f48, "Shift+Backspace closes the selected gap");
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(*d.harness.state().session.project, *before_gap);
+
+    // 2. Selected clip + Shift+Backspace ripple-deletes the clip and pulls clip B left.
+    let item = d.harness.state().session.project.items.values().find(|i| i.has_video() && !i.has_audio() && i.as_media().is_some()).unwrap().id;
+    let mid_id = filmcraft_project::ClipId(
+        d.ok("engine.execute", json!({"command": "timeline.place", "params": {"track": "V1", "item": item.0, "frame": 48, "duration": f30}}))["clips"][0]
+            .as_u64()
+            .unwrap(),
+    );
+    d.frames(2);
+    let before_clip = d.harness.state().session.project.clone();
+    d.ok("ui.set", json!({"focused": "Timeline"}));
+    d.ok("engine.execute", json!({"command": "timeline.select", "params": {"clips": [mid_id.0]}}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "Shift+Backspace"}));
+    d.frames(3);
+    assert_eq!(d.start(b), b_before - f30, "Shift+Backspace ripple-deletes the selected clip");
+    assert!(d.harness.state().session.active_sequence().unwrap().find_item(mid_id).is_none());
+    d.ok("engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert_eq!(*d.harness.state().session.project, *before_clip);
+}

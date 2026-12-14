@@ -417,6 +417,16 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
         }
         return crate::panels::script::delete_selection(app);
     }
+    if id == "edit.clear" && params.as_object().is_none_or(|map| map.is_empty()) {
+        if app.ui.focused == PanelKind::EffectControls
+            && let Some(res) = crate::panels::effect_controls::clear_selected_keyframes(app)
+        {
+            return res;
+        }
+        if app.ui.focused.is_timeline() && app.ui.timeline_keyframe_focus && crate::panels::timeline_volume::delete_selected_timeline_keyframes(app) {
+            return Ok(Value::Null);
+        }
+    }
     if matches!(id, "script.thumbnailBack" | "script.thumbnailForward") {
         return crate::panels::script::shuttle_thumbnail(app, ctx, if id == "script.thumbnailBack" { -1 } else { 1 });
     }

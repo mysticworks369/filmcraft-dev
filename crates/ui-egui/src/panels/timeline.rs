@@ -48,8 +48,8 @@ use interact::{interact, move_transition_preview, preview_drag};
 #[cfg(test)]
 use layout::new_track_at;
 pub(crate) use layout::reveal_playhead;
-use layout::video_row_tops;
 pub use layout::{Layout, Row, max_scroll, min_pps, scroll_to_reveal, timeline_extent, zoom_about};
+use layout::{audio_row_tops, video_row_tops};
 #[cfg(test)]
 pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 use ruler::draw_top;
@@ -400,14 +400,15 @@ fn show_inner(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: crate
         let rect = Rect::from_min_max(pos2(content.min.x, top), pos2(content.max.x, top + h));
         rows.push(Row { track: tr.id, kind: TrackKind::Video, index: i, rect, lane: false });
     }
+    let ah = app.ui.timeline.audio_track_h;
     let a_heights: Vec<f32> = seq.audio_tracks.iter().map(|tr| app.ui.timeline.track_height(tr.id, TrackKind::Audio)).collect();
-    let max_as = (a_heights.iter().sum::<f32>() - audio_area.height()).max(0.0);
-    app.ui.timeline.a_scroll = app.ui.timeline.a_scroll.clamp(0.0, max_as);
-    let mut ay = audio_area.min.y - app.ui.timeline.a_scroll;
-    for ((i, tr), h) in seq.audio_tracks.iter().enumerate().zip(a_heights) {
-        let rect = Rect::from_min_max(pos2(content.min.x, ay), pos2(content.max.x, ay + h));
+    let last_a_h = a_heights.last().copied().unwrap_or(ah);
+    let keep_visible = last_a_h.min(audio_area.height() * 0.65);
+    let audio_empty_h = (audio_area.height() - keep_visible).max(0.0).min((audio_area.height() * 0.6).max(ah));
+    let (audio_tops, max_as) = audio_row_tops(audio_area, &a_heights, audio_empty_h, &mut app.ui.timeline.a_scroll);
+    for (((i, tr), top), h) in seq.audio_tracks.iter().enumerate().zip(audio_tops).zip(a_heights) {
+        let rect = Rect::from_min_max(pos2(content.min.x, top), pos2(content.max.x, top + h));
         rows.push(Row { track: tr.id, kind: TrackKind::Audio, index: i, rect, lane: app.ui.timeline.track_lanes.contains_key(&tr.id.0) });
-        ay += h;
     }
     let (v_scroll, a_scroll) = (app.ui.timeline.v_scroll, app.ui.timeline.a_scroll);
     let layout = Layout { content, ruler, rows: rows.clone(), pps, scroll, split_y, v_scroll, a_scroll };
@@ -709,6 +710,7 @@ fn animate_view(app: &mut FilmcraftApp, ctx: &egui::Context, content: Rect, seq_
         if moved
             && !app.playback.playing
             && !v.fit_pending
+            && app.tl.drag.is_none()
             && let Some(s) = scroll_to_reveal(ph, v.target_scroll, v.target_pps, content.width() as f64)
         {
             v.target_scroll = s;

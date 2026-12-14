@@ -95,6 +95,24 @@ pub(super) fn video_row_tops(area: Rect, heights: &[f32], empty_h: f32, v_scroll
     (tops, max_vs)
 }
 
+/// The top of each audio row with per-track `heights`, A1 first: A1 sits at the top of `area`
+/// and the tracks stack downward; `a_scroll` (clamped here) shifts them up. Also gives the
+/// largest `a_scroll`. The scroll range includes `empty_h` of empty space below the last track
+/// so the lowest audio track (e.g. A6–A8) can scroll well above the Mix bar and be dragged taller
+/// freely (and clips dropped below it can add a new audio track).
+pub(super) fn audio_row_tops(area: Rect, heights: &[f32], empty_h: f32, a_scroll: &mut f32) -> (Vec<f32>, f32) {
+    let total = heights.iter().sum::<f32>() + empty_h;
+    let max_as = (total - area.height()).max(0.0);
+    *a_scroll = a_scroll.clamp(0.0, max_as);
+    let mut tops = Vec::with_capacity(heights.len());
+    let mut y = area.min.y - *a_scroll;
+    for &h in heights {
+        tops.push(y);
+        y += h;
+    }
+    (tops, max_as)
+}
+
 /// How far the Timeline reaches, in seconds: ten minutes past the end of the sequence. Premiere
 /// Pro's Timeline does the same (on a 6 s sequence its view stops with 00:10:06 at the right
 /// edge). The view cannot be scrolled past it and the scroll bar spans it.
