@@ -29,6 +29,10 @@ fn default_thumb_w() -> f32 {
     DEFAULT_THUMB_W
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// View-only UI state for the AI Storyboard panel (persisted beat/take data lives on `Project`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoryboardUi {
@@ -36,6 +40,10 @@ pub struct StoryboardUi {
     pub thumb_width: f32,
     #[serde(default)]
     pub picks_only: bool,
+    #[serde(default = "default_true")]
+    pub show_images: bool,
+    #[serde(default = "default_true")]
+    pub show_videos: bool,
     #[serde(skip)]
     pub selected: Option<(BeatId, ItemId)>,
     #[serde(skip)]
@@ -46,8 +54,21 @@ pub struct StoryboardUi {
 
 impl Default for StoryboardUi {
     fn default() -> Self {
-        Self { thumb_width: DEFAULT_THUMB_W, picks_only: false, selected: None, adding_beat: None, renaming_beat: None }
+        Self { thumb_width: DEFAULT_THUMB_W, picks_only: false, show_images: true, show_videos: true, selected: None, adding_beat: None, renaming_beat: None }
     }
+}
+
+fn is_still_item(app: &FilmcraftApp, item_id: ItemId) -> bool {
+    app.session.project.item(item_id).and_then(|it| it.as_media()).is_some_and(|m| matches!(m.info.kind, MediaKind::Still | MediaKind::ImageSequence))
+}
+
+fn take_matches_filters(app: &FilmcraftApp, take: &StoryboardTake) -> bool {
+    let ui = &app.ui.storyboard;
+    if ui.picks_only && !take.starred {
+        return false;
+    }
+    let is_still = is_still_item(app, take.item);
+    if is_still { ui.show_images } else { ui.show_videos }
 }
 
 /// Deferred engine commands collected during layout so immutable project snapshots never conflict.
@@ -116,6 +137,27 @@ fn draw_toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, beats: &[StoryboardBe
             app.ui.storyboard.picks_only = !picks;
         }
 
+        // Media-kind filter buttons: Camera (photos/stills) & Film (videos).
+        // Both lit accent blue when both are visible; click either to toggle it off/on.
+        let show_img = app.ui.storyboard.show_images;
+        let show_vid = app.ui.storyboard.show_videos;
+        if media_filter_button(app, ui, Icon::Camera, show_img, "storyboard.filterImages", "Photos (stills)", tl!("Show photos / stills"), t) {
+            if show_img && !show_vid {
+                app.ui.storyboard.show_images = true;
+                app.ui.storyboard.show_videos = true;
+            } else {
+                app.ui.storyboard.show_images = !show_img;
+            }
+        }
+        if media_filter_button(app, ui, Icon::Film, show_vid, "storyboard.filterVideos", "Videos", tl!("Show videos"), t) {
+            if show_vid && !show_img {
+                app.ui.storyboard.show_images = true;
+                app.ui.storyboard.show_videos = true;
+            } else {
+                app.ui.storyboard.show_videos = !show_vid;
+            }
+        }
+
         ui.separator();
         ui.label(egui::RichText::new(tl!("Size")).size(11.0).color(t.text_dim));
         let slider = ui.add(
@@ -135,6 +177,29 @@ fn draw_toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, beats: &[StoryboardBe
         });
     });
     ui.separator();
+}
+
+/// Compact icon toggle button for Photos (`Icon::Camera`) / Videos (`Icon::Film`): lit accent blue
+/// when enabled, muted when filtered out.
+#[allow(clippy::too_many_arguments)]
+fn media_filter_button(app: &mut FilmcraftApp, ui: &mut egui::Ui, icon: Icon, active: bool, auto_id: &str, auto_label: &str, tip: &str, t: &Tokens) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
+    let resp = resp.on_hover_text(tip);
+    let fill = if active {
+        t.accent.gamma_multiply(if resp.hovered() { 0.42 } else { 0.28 })
+    } else if resp.hovered() {
+        t.hover
+    } else {
+        t.panel_bg
+    };
+    let stroke_col = if active { t.accent } else { t.separator };
+    let icon_col = if active { t.accent } else { t.text_dim };
+    ui.painter().rect_filled(r, 3.0, fill);
+    ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    icons::paint(ui.painter(), r.shrink(3.5), icon, icon_col);
+    let label = format!("{auto_label} ({})", if active { "on" } else { "off" });
+    app.auto.add(auto_id, r, &label);
+    resp.clicked()
 }
 
 fn draw_add_beat_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &Tokens, actions: &mut Actions) {
@@ -301,15 +366,19 @@ fn queue_swap_beats(app: &FilmcraftApp, a: usize, b: usize, actions: &mut Action
 }
 
 fn draw_beat_takes(app: &mut FilmcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, beat: &StoryboardBeat, t: &Tokens, actions: &mut Actions) {
-    let picks_only = app.ui.storyboard.picks_only;
-    let visible_takes: Vec<&StoryboardTake> = beat.takes.iter().filter(|tk| !picks_only || tk.starred).collect();
+    let visible_takes: Vec<&StoryboardTake> = beat.takes.iter().filter(|tk| take_matches_filters(app, tk)).collect();
 
     if beat.takes.is_empty() {
         ui.label(egui::RichText::new(tlf!("No takes yet — send files to beat {n} from Claude.", n = beat.number)).size(11.0).color(t.text_faint));
         return;
     }
     if visible_takes.is_empty() {
-        ui.label(egui::RichText::new(tlf!("No pick starred yet ({n} takes hidden).", n = beat.takes.len())).size(11.0).color(t.text_faint));
+        let msg = if app.ui.storyboard.picks_only && beat.starred_item().is_none() {
+            tlf!("No pick starred yet ({n} takes hidden).", n = beat.takes.len())
+        } else {
+            tlf!("No matching takes ({n} hidden by filter).", n = beat.takes.len())
+        };
+        ui.label(egui::RichText::new(msg).size(11.0).color(t.text_faint));
         return;
     }
 
@@ -495,8 +564,7 @@ fn handle_keyboard(app: &mut FilmcraftApp, ctx: &egui::Context, beats: &[Storybo
     if !(left || right || up || down || open || star || del) {
         return;
     }
-    let picks_only = app.ui.storyboard.picks_only;
-    let visible = |b: &StoryboardBeat| -> Vec<ItemId> { b.takes.iter().filter(|tk| !picks_only || tk.starred).map(|tk| tk.item).collect() };
+    let visible = |b: &StoryboardBeat| -> Vec<ItemId> { b.takes.iter().filter(|tk| take_matches_filters(app, tk)).map(|tk| tk.item).collect() };
     let cur = app.ui.storyboard.selected.and_then(|(bid, item)| {
         let bi = beats.iter().position(|b| b.id == bid)?;
         let items = visible(&beats[bi]);
