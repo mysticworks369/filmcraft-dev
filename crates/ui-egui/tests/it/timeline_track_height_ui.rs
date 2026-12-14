@@ -294,3 +294,40 @@ fn footer_slider_and_shift_drag_resize_all_tracks_together() {
     let (vs, as_) = d.track_heights();
     assert!(vs[0] > 100.0 && as_[0] > 100.0 && (vs[0] - vs[1]).abs() < 0.5, "footer slider resized all tracks together: {vs:?} / {as_:?}");
 }
+
+/// With many audio tracks (A1..A8), scrolling down leaves generous empty space below the last
+/// audio track above the Mix bar so the user can freely drag A8's bottom edge to make it taller.
+#[test]
+fn bottom_audio_track_scrolls_past_end_and_resizes_freely() {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1400.0, 1100.0)));
+    {
+        let seq = d.app().session.active_sequence().unwrap();
+        let add_a = 8usize.saturating_sub(seq.audio_tracks.len());
+        if add_a > 0 {
+            d.ok("engine.execute", json!({"command": "sequence.addTracks", "params": {"video": 0, "audio": add_a}}));
+        }
+    }
+    d.ok("ui.set", json!({"timeline": {"videoTrackHeight": 36.0, "audioTrackHeight": 40.0}}));
+    d.frames(3);
+
+    // Scroll all the way to the bottom of the audio pane.
+    d.harness.state_mut().ui.timeline.a_scroll = 10_000.0;
+    d.frames(3);
+    let layout = d.app().tl.layout.clone().expect("timeline layout");
+    let a8_row = layout.rows.iter().rfind(|r| r.kind == filmcraft_project::TrackKind::Audio).expect("A8 row");
+    let audio_bottom = layout.content.max.y - 34.0; // MASTER_H
+    assert!(
+        a8_row.rect.min.y >= layout.split_y && audio_bottom - a8_row.rect.max.y >= 60.0,
+        "scrolling past A8 must keep A8 visible with generous empty room below it above Mix (a8={:?}, split_y={}, audio_bottom={})",
+        a8_row.rect,
+        layout.split_y,
+        audio_bottom
+    );
+
+    // Drag A8's bottom edge downward by 90 px: A8 grows freely while A1..A7 keep their heights.
+    let (_, a_before) = d.track_heights();
+    d.drag("timeline.track.A8.resize", 0.5, 90.0);
+    let (_, a_after) = d.track_heights();
+    assert!(a_after[7] > a_before[7] + 60.0, "A8 grew generously: {} -> {}", a_before[7], a_after[7]);
+    assert_eq!(&a_after[..7], &a_before[..7], "A1..A7 heights unchanged");
+}

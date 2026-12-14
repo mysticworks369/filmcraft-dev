@@ -14,6 +14,8 @@ pub const FILMCRAFT_PANEL: &[Entry] = &[
     // the forward-delete key (Delete on Windows and Linux keyboards) clears timeline clips too;
     // application-wide it is Project ▸ Clear (#243)
     ("edit.clear", "Delete", "Timeline"),
+    // macOS keyboards label Backspace "delete", so Shift+Delete in Premiere is Shift+Backspace here
+    ("edit.rippleDelete", "Shift+Backspace", "Timeline"),
     ("file.newBin", "Cmd+B", "Project"),
     ("edit.undo", "Left", "History"),
     ("edit.redo", "Right", "History"),
@@ -90,6 +92,7 @@ pub const PREMIERE: &[Entry] = &[
     ("edit.clear", "Backspace", "Timeline"),
     ("edit.clear", "Backspace", "Effect Controls"),
     ("edit.rippleDelete", "Shift+Delete", ""),
+    ("edit.rippleDelete", "Shift+Backspace", "Timeline"),
     ("edit.rippleDelete", "Alt+Backspace", "Timeline"),
     ("edit.duplicate", "Cmd+Shift+/", ""),
     ("edit.selectAll", "Cmd+A", ""),

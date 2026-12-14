@@ -777,7 +777,10 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
         let t_here = layout.tick_at(p.x);
         let new = match d {
             Drag::Scrub { initial } => {
-                let mut tt = rate.snap_nearest(t_here.max(Tick::ZERO));
+                // Keep the scrubbed playhead inside the visible timeline viewport; holding near or
+                // past an edge pans smoothly via edge auto-scroll below instead of teleporting.
+                let scrub_x = p.x.clamp(layout.content.min.x, layout.content.max.x);
+                let mut tt = rate.snap_nearest(layout.tick_at(scrub_x).max(Tick::ZERO));
                 // Shift snaps; Settings ▸ Timeline ▸ "Snap playhead in Timeline when Snap is enabled"
                 if mods.shift || app.session.prefs.timeline.snap_playhead {
                     tt = snap_playhead(app, seq, layout, tt);
@@ -965,15 +968,24 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
         if matches!(app.tl.drag, Some(Drag::Slip { .. })) {
             crate::panels::slip_monitor::paint_timeline_offset(app, ui.painter(), p);
         }
-        // auto-scroll when dragging near the edges
+        // Smooth, frame-rate-independent auto-scroll when dragging near or past the horizontal edges.
         if !matches!(app.tl.drag, Some(Drag::Pan { .. }) | Some(Drag::ZoomBar { .. }) | Some(Drag::Volume(_))) {
+            let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.001, 0.05));
+            let right_over = p.x - (layout.content.max.x - 24.0);
+            let left_over = (layout.content.min.x + 24.0) - p.x;
+            let px_per_sec = |over: f32| -> f64 { (90.0 + f64::from(over.max(0.0)) * 4.5).clamp(90.0, 420.0) };
             let v = &mut app.ui.timeline;
-            if p.x > layout.content.max.x - 20.0 {
-                v.target_scroll += 6.0 / v.pps;
+            let limit = super::layout::max_scroll(seq.duration().seconds(), layout.content.width(), v.pps);
+            if right_over > 0.0 && v.scroll < limit {
+                let step = px_per_sec(right_over) * dt / v.pps;
+                v.target_scroll = (v.target_scroll + step).min(limit);
                 v.scroll = v.target_scroll;
-            } else if p.x < layout.content.min.x + 10.0 && v.scroll > 0.0 {
-                v.target_scroll = (v.target_scroll - 6.0 / v.pps).max(0.0);
+                ctx.request_repaint();
+            } else if left_over > 0.0 && v.scroll > 0.0 {
+                let step = px_per_sec(left_over) * dt / v.pps;
+                v.target_scroll = (v.target_scroll - step).max(0.0);
                 v.scroll = v.target_scroll;
+                ctx.request_repaint();
             }
         }
     }

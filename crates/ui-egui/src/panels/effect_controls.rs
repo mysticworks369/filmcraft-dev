@@ -38,6 +38,49 @@ const PROPS_VALUE_R: f32 = PROPS_NAV_X + NAV_STEP + 12.0;
 /// Minimum normalized clip span shown in the zoomed Effect Controls keyframe lane (50× zoom).
 const MIN_EC_SPAN: f64 = 0.02;
 
+/// If Effect Controls currently displays any selected keyframes in `app.ui.keyframe_selection`,
+/// delete all of them in a single undo step and clear the keyframe selection. Returns `None` when
+/// no live keyframes are selected for the currently shown clips.
+pub(crate) fn clear_selected_keyframes(app: &mut FilmcraftApp) -> Option<Result<Value, String>> {
+    let shown = selected_clips(app);
+    let live_keys: Vec<_> = app
+        .session
+        .active_sequence()
+        .map(|q| {
+            app.ui
+                .keyframe_selection
+                .iter()
+                .filter(|k| {
+                    shown.iter().any(|(c, _, _)| c.0 == k.clip)
+                        && q.find_item(filmcraft_project::ClipId(k.clip))
+                            .and_then(|(_, it)| it.effects.get(k.effect))
+                            .and_then(|e| match k.mask {
+                                Some(m) => e.masks.get(m).and_then(|mk| mk.param(&k.param)),
+                                None => e.params.get(&k.param),
+                            })
+                            .is_some_and(|p| p.keyframes.iter().any(|kf| kf.time == k.time))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if live_keys.is_empty() {
+        return None;
+    }
+    let res = app.session.execute("effects.deleteKeyframe", json!({"keyframes": live_keys})).map_err(|e| e.to_string());
+    if res.is_ok() {
+        app.ui.keyframe_selection.clear();
+    }
+    Some(res)
+}
+
+/// The last timeline frame that belongs to `it` (`[it.start, it.end())`). Scrubbing or jumping to
+/// the right edge of Effect Controls lands here rather than `it.end()`, which is frame 0 of the
+/// next clip.
+fn last_playable_frame(it: &TrackItem, rate: filmcraft_time::FrameRate) -> Tick {
+    rate.snap((it.end() - Tick(1)).max(it.start)).max(it.start)
+}
+
 /// Normalized `[start, end]` zoom window (`0.0..=1.0`) of Effect Controls' keyframe lane
 /// (#641 / #645).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -587,7 +630,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if (sresp.dragged() || sresp.clicked())
         && let Some(pos) = sresp.interact_pointer_pos()
     {
-        let tk = rate.snap_nearest(view.tick_of(lane, &it, pos.x));
+        let tk = rate.snap_nearest(view.tick_of(lane, &it, pos.x)).clamp(it.start, last_playable_frame(&it, rate));
         app.stop_for_scrub();
         app.session.set_playhead(tk);
     }
@@ -754,7 +797,8 @@ fn keyframe_nav(
             if resp.clicked()
                 && let Some(k) = target
             {
-                actions.push(("playhead.set".into(), json!({"time": timeline_time_of(it, k).0})));
+                let last = last_playable_frame(it, app.session.sequence_rate());
+                actions.push(("playhead.set".into(), json!({"time": timeline_time_of(it, k).clamp(it.start, last).0})));
             }
         }
     }
@@ -965,7 +1009,8 @@ pub(crate) fn param_row(
             let col = if selected { t.hot_text } else { Color32::from_rgb(0xb0, 0xb0, 0xb0) };
             selection::paint(&lane_painter, kr, k.interp, col);
             if resp.clicked_by(egui::PointerButton::Primary) {
-                actions.push(("playhead.set".into(), json!({"time": tl.0})));
+                let last = last_playable_frame(it, app.session.sequence_rate());
+                actions.push(("playhead.set".into(), json!({"time": tl.clamp(it.start, last).0})));
             }
             resp.context_menu(|ui| {
                 let spatial = matches!(k.value, ParamValue::Vec2(_)).then_some(k.spatial);
@@ -1697,8 +1742,9 @@ pub(crate) fn graph_rows(
     {
         let rate = app.session.active_sequence().map(|q| q.settings.frame_rate).unwrap_or_default();
         let mut timeline = rate.snap_nearest(view.tick_of(*lane, it, pos.x));
-        if timeline >= it.end() {
-            timeline = rate.snap((it.end() - Tick(1)).max(it.start));
+        let last = last_playable_frame(it, rate);
+        if timeline > last {
+            timeline = last;
         }
         // Sampled where the command stores the keyframe (a reversed clip runs backwards from its
         // out point, which `to_media` doesn't model).

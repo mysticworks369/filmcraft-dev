@@ -987,3 +987,56 @@ fn motion_path_drag_linear_and_spatial_bezier() {
     assert_eq!(kf0_lin.spatial, filmcraft_project::SpatialInterpolation::Linear);
     assert!(d.find(&out_id).is_none(), "Linear hides spatial Bezier handle");
 }
+
+/// Scrubbing all the way to (or past) the right edge of the Effect Controls ruler must stay on the
+/// selected clip's last playable frame rather than stepping onto frame 0 of the following clip.
+#[test]
+fn effect_controls_scrub_to_right_edge_stays_on_clips_last_frame() {
+    let (mut d, clip) = Driver::demo();
+    let rate = d.harness.state().session.sequence_rate();
+    let clip_end = clip.start + clip.duration;
+    let last_frame = rate.snap(Tick(clip_end - 1)).0;
+    let [x, y, w, h] = d.rect("effectControls.ruler");
+    let mid_y = y + h * 0.5;
+
+    // Click right on the right edge of the ruler, then drag past it.
+    d.ok("ui.click", json!({"x": x + w - 0.5, "y": mid_y}));
+    d.frames(3);
+    assert_eq!(d.playhead(), last_frame, "clicking right edge lands on the clip's last playable frame, not the next clip");
+    assert!(d.playhead() < clip_end, "playhead must stay strictly before the next clip's start");
+
+    d.ok("ui.drag", json!({"from": {"x": x + w * 0.5, "y": mid_y}, "to": {"x": x + w + 40.0, "y": mid_y}, "steps": 6}));
+    d.frames(3);
+    assert_eq!(d.playhead(), last_frame, "dragging past right edge stays clamped on the clip's last playable frame");
+}
+
+/// Invoking Edit ▸ Clear from the top menu bar while keyframes are selected in Effect Controls
+/// removes all selected keyframes in one undo step without deleting the clip.
+#[test]
+fn edit_clear_menu_deletes_selected_effect_controls_keyframes() {
+    let (mut d, clip) = Driver::demo();
+    let rate = d.harness.state().session.sequence_rate();
+    for (f, val) in [(0, 100.0), (12, 120.0), (24, 140.0), (36, 160.0)] {
+        d.exec(
+            "effects.setParam",
+            json!({"clip": clip.id, "effect": "motion", "param": "scale", "value": val, "keyframe": true, "time": clip.start + rate.tick_of(f).0}),
+        );
+    }
+    let scale_keys = d.parameter(&clip, "motion", "scale").keyframes;
+    assert_eq!(scale_keys.len(), 4);
+    let motion_idx =
+        d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).unwrap().1.effects.iter().position(|e| e.effect == "motion").unwrap();
+    let sel: Vec<_> = scale_keys[1..].iter().map(|k| json!({"clip": clip.id, "effect": motion_idx, "param": "scale", "time": k.time.0})).collect();
+    d.ok("ui.set", json!({"focused": "EffectControls", "keyframeSelection": sel}));
+    d.frames(2);
+    let undo_before = d.harness.state().session.history.undo.len();
+
+    d.ok("ui.menu.invoke", json!({"id": "edit.clear"}));
+    d.frames(3);
+
+    assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).is_some(), "clip stays intact");
+    assert_eq!(d.parameter(&clip, "motion", "scale").keyframes.len(), 1, "3 selected keyframes deleted, 1 kept");
+    assert_eq!(d.harness.state().session.history.undo.len(), undo_before + 1, "single undo step");
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.parameter(&clip, "motion", "scale").keyframes.len(), 4, "undo restores all 3 keyframes");
+}
