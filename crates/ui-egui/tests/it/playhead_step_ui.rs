@@ -113,7 +113,8 @@ fn scrubbing_past_the_right_edge_pans_smoothly_without_runaway_jumps() {
     let past_right_x = layout.content.max.x + 40.0;
     let visible_seconds = f64::from(layout.content.width()) / harness.state().ui.timeline.pps;
 
-    // Press on the ruler and drag past the right edge, holding for 30 frames (0.5 s at 60 fps).
+    // 1. Gently enter the edge zone (10 px inside the 36 px trigger): slow, controlled crawl.
+    let gentle_x = layout.content.max.x - 26.0;
     harness.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(start_x, ruler_y)));
     harness.input_mut().events.push(egui::Event::PointerButton {
         pos: egui::pos2(start_x, ruler_y),
@@ -123,10 +124,19 @@ fn scrubbing_past_the_right_edge_pans_smoothly_without_runaway_jumps() {
     });
     harness.step();
     for _ in 0..30 {
+        harness.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(gentle_x, ruler_y)));
+        harness.step();
+    }
+    let scroll_gentle = harness.state().ui.timeline.scroll;
+
+    // 2. Push further past the right edge (+40 px) for another 0.5 s: accelerates progressively
+    //    without ever rocketing dozens of viewports down the timeline.
+    for _ in 0..30 {
         harness.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(past_right_x, ruler_y)));
         harness.step();
     }
     let scroll_after = harness.state().ui.timeline.scroll;
+    let fast_delta = scroll_after - scroll_gentle;
     let playhead_after = harness.state().session.playhead().seconds();
     harness.input_mut().events.push(egui::Event::PointerButton {
         pos: egui::pos2(past_right_x, ruler_y),
@@ -136,12 +146,14 @@ fn scrubbing_past_the_right_edge_pans_smoothly_without_runaway_jumps() {
     });
     harness.step();
 
-    // Must have panned gently rightward (positive scroll), but far less than a single viewport
-    // width in 0.5 s — before the fix, 30 frames jumped ~28 viewport widths (~300+ seconds!).
-    assert!(scroll_after > 0.2, "holding past right edge should pan gently right: scroll={scroll_after}");
+    assert!(scroll_gentle > 0.5, "entering the edge zone should pan gently right: scroll={scroll_gentle:.2}s");
     assert!(
-        scroll_after < visible_seconds * 0.5,
-        "0.5 s edge scrub must not rocket multiple viewports (scroll={scroll_after:.2}s, viewport={visible_seconds:.2}s)"
+        fast_delta > scroll_gentle * 3.0,
+        "pushing further past the edge should accelerate progressively (gentle={scroll_gentle:.2}s, fast={fast_delta:.2}s)"
+    );
+    assert!(
+        fast_delta < visible_seconds * 2.0,
+        "0.5 s max edge scrub must stay bounded and never rocket dozens of viewports (delta={fast_delta:.2}s, viewport={visible_seconds:.2}s)"
     );
     assert!(
         playhead_after <= scroll_after + visible_seconds + 0.1,

@@ -968,12 +968,17 @@ fn drag_update(app: &mut FilmcraftApp, ui: &mut egui::Ui, resp: &egui::Response,
         if matches!(app.tl.drag, Some(Drag::Slip { .. })) {
             crate::panels::slip_monitor::paint_timeline_offset(app, ui.painter(), p);
         }
-        // Smooth, frame-rate-independent auto-scroll when dragging near or past the horizontal edges.
+        // Smooth, frame-rate-independent auto-scroll when dragging near or past the horizontal
+        // edges: starts gently at the 36 px edge zone (160 px/s) and ramps quadratically up to
+        // 2,000 px/s when pushed ~44 px past the border.
         if !matches!(app.tl.drag, Some(Drag::Pan { .. }) | Some(Drag::ZoomBar { .. }) | Some(Drag::Volume(_))) {
             let dt = f64::from(ctx.input(|i| i.stable_dt).clamp(0.001, 0.05));
-            let right_over = p.x - (layout.content.max.x - 24.0);
-            let left_over = (layout.content.min.x + 24.0) - p.x;
-            let px_per_sec = |over: f32| -> f64 { (90.0 + f64::from(over.max(0.0)) * 4.5).clamp(90.0, 420.0) };
+            let right_over = p.x - (layout.content.max.x - 36.0);
+            let left_over = (layout.content.min.x + 36.0) - p.x;
+            let px_per_sec = |over: f32| -> f64 {
+                let u = f64::from((over / 80.0).clamp(0.0, 1.0));
+                160.0 + 1840.0 * u * u
+            };
             let v = &mut app.ui.timeline;
             let limit = super::layout::max_scroll(seq.duration().seconds(), layout.content.width(), v.pps);
             if right_over > 0.0 && v.scroll < limit {
