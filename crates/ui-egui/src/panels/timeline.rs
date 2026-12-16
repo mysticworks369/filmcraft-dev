@@ -24,6 +24,7 @@ mod clips;
 mod drops;
 mod edits;
 mod empty;
+mod fades;
 pub(super) mod lines;
 mod menus;
 pub(super) mod model;
@@ -32,6 +33,7 @@ mod probe;
 mod toolbar;
 mod waveforms;
 
+pub(crate) use fades::FadeHandles;
 #[cfg(test)]
 pub(crate) use menus::{CLIP_MENU, EDIT_POINT_TYPES};
 pub(crate) use probe::{hit_json, locate};
@@ -301,7 +303,7 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
         let tv = if secondary { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
         refit_after_first_clip(tv, seq.duration().seconds() <= 0.0);
     }
-    let tip = if secondary { app.tl2.preview.tip() } else { app.tl.preview.tip() };
+    let tip = if secondary { app.tl2.preview.tip() } else { app.tl.preview.tip().or_else(|| fades::active_tip(&ctx, seq)) };
     let palette = label_palette(app);
     let render_bar = render_bar(app, seq_id);
     let storage = model::Storage::new_for(app, seq, seq_id, pane);
@@ -415,6 +417,9 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
     }
     edits::apply_pane(app, &ctx, pane, seq_id, output.edits);
     edits::refresh_cross_drag(app, &ctx, pane, seq_id);
+    if !secondary {
+        fades::after_timeline(app, ui, rect, seq_id, seq);
+    }
     if let Some(time) = output.toolbar.as_ref().and_then(|toolbar| menus::time_field(ui, response.rect, toolbar)) {
         super::time_display::menu(app, ui, &time, &format!("{pane_key}.timecode"));
     }
