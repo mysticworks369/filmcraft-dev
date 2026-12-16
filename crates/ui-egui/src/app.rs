@@ -331,6 +331,8 @@ impl FilmcraftApp {
             self.cross_move_source = None;
             self.tab_split_drag = None;
             self.last_active_sequence_seen = self.session.state.active_sequence;
+            self.ui.timeline.sync_clip_lanes_epoch(self.session.document_epoch);
+            self.ui.timeline2.sync_clip_lanes_epoch(self.session.document_epoch);
             // the new frame server needs the Memory settings
             self.applied_prefs = None;
         }
