@@ -330,9 +330,9 @@ fn add_take(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Collapse the `file.import` + storyboard edit into one atomic undo step.
     if s.history.undo.len() > undo_before + 1 {
-        let (_, earliest_project, origin) = s.history.undo.remove(undo_before);
+        let (_, earliest_project, origin, extra) = s.history.undo.remove(undo_before);
         s.history.undo.truncate(undo_before);
-        s.history.undo.push(("Add Storyboard Take".to_string(), earliest_project, origin));
+        s.history.undo.push(("Add Storyboard Take".to_string(), earliest_project, origin, extra));
     }
 
     Ok(result)

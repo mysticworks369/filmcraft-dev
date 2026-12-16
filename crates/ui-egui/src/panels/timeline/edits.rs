@@ -330,11 +330,10 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit:
         // and audio tracks together by the drag delta.
         TimelineEdit::TrackHeight { track, height, from, .. } => {
             let shift = ctx.input(|i| i.modifiers.shift);
-            let tv_ref = |app: &mut FilmcraftApp| if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
             match height {
                 DragEvent::Begin(h) => {
                     if shift {
-                        let tv = tv_ref(app);
+                        let tv = if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
                         let initial = (tv.video_track_h, tv.audio_track_h);
                         app.tl.all_tracks_drag = Some(initial);
                         let d = *h - *from;
@@ -348,7 +347,7 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit:
                 DragEvent::Update(h) => {
                     if let Some((v0, a0)) = app.tl.all_tracks_drag {
                         let d = *h - *from;
-                        let tv = tv_ref(app);
+                        let tv = if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
                         tv.video_track_h = (v0 + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                         tv.audio_track_h = (a0 + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                     } else {
@@ -358,7 +357,7 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit:
                 DragEvent::Commit(h) => {
                     if let Some((v0, a0)) = app.tl.all_tracks_drag.take() {
                         let d = *h - *from;
-                        let tv = tv_ref(app);
+                        let tv = if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
                         tv.video_track_h = (v0 + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                         tv.audio_track_h = (a0 + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                     } else {
@@ -369,7 +368,7 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit:
                     app.tl.all_tracks_drag = None;
                     if shift {
                         let d = *h - *from;
-                        let tv = tv_ref(app);
+                        let tv = if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
                         tv.video_track_h = (tv.video_track_h + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                         tv.audio_track_h = (tv.audio_track_h + d).clamp(MIN_TRACK_H, MAX_TRACK_H);
                     } else {
@@ -378,7 +377,7 @@ fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit:
                 }
                 DragEvent::Cancel => {
                     if let Some((v0, a0)) = app.tl.all_tracks_drag.take() {
-                        let tv = tv_ref(app);
+                        let tv = if pane == PanelKind::Timeline2 { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
                         tv.video_track_h = v0;
                         tv.audio_track_h = a0;
                     } else {
