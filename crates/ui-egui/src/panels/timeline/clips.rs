@@ -417,6 +417,17 @@ pub(super) fn paint(
         // Quick clip-corner fades: curve shading and top-corner drag handles.
         let highlight = app.session.state.selection.contains(&id) || cx.painter.ctx().pointer_hover_pos().is_some_and(|p| visible.contains(p));
         super::fades::paint(cx, body, visible, it, highlight);
+        // Single-clip Keyframe Edit light indicator: crisp warm amber border + top bar on the lit clip.
+        if tv.keyframe_edit_clip == Some(id) {
+            let lit = Color32::from_rgb(0xf5, 0x9e, 0x0b);
+            let r = body.intersect(visible);
+            if r.is_positive() {
+                cx.data_shapes([
+                    Shape::rect_filled(Rect::from_min_max(r.min, pos2(r.max.x, (r.min.y + 3.0).min(r.max.y))), 0.0, lit),
+                    Shape::rect_stroke(r, 2.0, Stroke::new(2.0, lit), egui::StrokeKind::Inside),
+                ]);
+            }
+        }
     });
 }
 

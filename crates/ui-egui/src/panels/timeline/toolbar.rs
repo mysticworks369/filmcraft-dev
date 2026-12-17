@@ -32,12 +32,34 @@ pub(crate) fn nest(ui: &mut Ui, on: bool) -> Response {
         .response
 }
 
+/// Shows the single-clip Keyframe Edit light in the Timeline toolbar lead: when lit, `←/→` step
+/// frames, `Return` drops a keyframe at the playhead, `↑/↓` adjust its value, `Del` removes it,
+/// and mouse dragging on the clip curve works alongside it.
+pub(crate) fn keyframe_edit(ui: &mut Ui, on: bool, prefix: &str) -> Response {
+    ToggleButton::new(tl!("Keyframe Edit (←/→ step · Return drop · ↑/↓ adjust · Del remove · Esc done)"), Bind::given(on))
+        .icon(IconSpec::svg(IconId::new("key_linear")))
+        .icon_only()
+        .automation_key(format!("{prefix}.toggle.keyframeEdit"))
+        .show(ui)
+        .edit
+        .response
+}
+
 /// Maps what the framework's toolbar buttons reported to engine commands. The commands toggle, so no
 /// `on` parameter is sent.
-pub(crate) fn after(app: &mut FilmcraftApp, ctx: &egui::Context, toolbar: &TimelineToolbar) {
-    // The lead slot's members come back in the order `toolbar_lead` returned them: Nest first.
+pub(crate) fn after(app: &mut FilmcraftApp, ctx: &egui::Context, toolbar: &TimelineToolbar, pane: crate::dock::PanelKind) {
+    // The lead slot's members come back in the order `toolbar_lead` returned them: Nest, then Keyframe Edit.
     if toolbar.lead.first().is_some_and(Response::clicked) {
         run(app, "sequence.nestSequences", json!({}));
+    }
+    if toolbar.lead.get(1).is_some_and(Response::clicked) {
+        // Release toolbar button focus so Arrow/Return/Delete keys immediately drive Keyframe Edit.
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+        crate::panels::timeline_volume::toggle_keyframe_edit(app, pane);
     }
     if toolbar.snap.value().is_some() {
         run(app, "sequence.snap", json!({}));

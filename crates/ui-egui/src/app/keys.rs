@@ -28,6 +28,31 @@ impl FilmcraftApp {
         if self.session.trim_play.dynamic.is_some() && crate::framework::take_window_cancel(ctx) {
             let _ = self.session.execute("trim.cancelDynamic", json!({}));
         }
+        // Esc exits single-clip Timeline Keyframe Edit mode when active.
+        let kf_edit_active = match self.ui.focused {
+            PanelKind::Timeline => self.ui.timeline.keyframe_edit_clip.is_some(),
+            PanelKind::Timeline2 => self.ui.timeline2.keyframe_edit_clip.is_some(),
+            _ => false,
+        };
+        if kf_edit_active && crate::framework::take_window_cancel(ctx) {
+            if self.ui.focused == PanelKind::Timeline2 {
+                self.ui.timeline2.keyframe_edit_clip = None;
+            } else {
+                self.ui.timeline.keyframe_edit_clip = None;
+            }
+            self.ui.status = tl!("Keyframe Edit OFF").to_string();
+        }
+        let kf_ran = crate::panels::timeline_volume::drain_keyframe_edit_keys(self, ctx);
+        if !kf_ran.is_empty() {
+            use crate::panels::timeline_volume::KeyframeEditKey;
+            self.fired.retain(|f| match f.command.id.as_str() {
+                "sequence.renderEffectsInToOut" => !kf_ran.contains(&KeyframeEditKey::Drop),
+                "playhead.prevEdit" | "playhead.prevEditAnyTrack" => !kf_ran.iter().any(|k| matches!(k, KeyframeEditKey::Nudge { up: true, .. })),
+                "playhead.nextEdit" | "playhead.nextEditAnyTrack" => !kf_ran.iter().any(|k| matches!(k, KeyframeEditKey::Nudge { up: false, .. })),
+                "edit.clear" | "edit.delete" => !kf_ran.contains(&KeyframeEditKey::Delete),
+                _ => true,
+            });
+        }
         for fired in std::mem::take(&mut self.fired) {
             self.run_fired(ctx, fired);
         }
@@ -77,6 +102,57 @@ impl FilmcraftApp {
             // A held Ctrl+V pastes once: a repeat would paste the same clips again.
             FirePhase::Repeat if id.starts_with("edit.paste") => return true,
             _ => {}
+        }
+        // Single-clip Timeline Keyframe Edit mode: while one clip's keyframe light is lit,
+        // Left/Right keep stepping frame-by-frame, Return drops a keyframe right at the playhead,
+        // Up/Down (Shift for coarse step) nudge its value (auto-dropping a keyframe if needed),
+        // and Delete/Backspace remove the keyframe at the playhead without touching the clip.
+        if matches!(self.ui.focused, PanelKind::Timeline | PanelKind::Timeline2) && crate::panels::timeline_volume::active_keyframe_edit(self).is_some() {
+            match id {
+                "sequence.renderEffectsInToOut" => {
+                    if phase == FirePhase::Press {
+                        match crate::panels::timeline_volume::drop_keyframe_at_playhead(self) {
+                            Ok(msg) | Err(msg) => self.ui.status = msg,
+                        }
+                    }
+                    return true;
+                }
+                "playhead.prevEdit" => {
+                    match crate::panels::timeline_volume::nudge_keyframe_at_playhead(self, true, false) {
+                        Ok(msg) | Err(msg) => self.ui.status = msg,
+                    }
+                    return true;
+                }
+                "playhead.nextEdit" => {
+                    match crate::panels::timeline_volume::nudge_keyframe_at_playhead(self, false, false) {
+                        Ok(msg) | Err(msg) => self.ui.status = msg,
+                    }
+                    return true;
+                }
+                "playhead.prevEditAnyTrack" => {
+                    match crate::panels::timeline_volume::nudge_keyframe_at_playhead(self, true, true) {
+                        Ok(msg) | Err(msg) => self.ui.status = msg,
+                    }
+                    return true;
+                }
+                "playhead.nextEditAnyTrack" => {
+                    match crate::panels::timeline_volume::nudge_keyframe_at_playhead(self, false, true) {
+                        Ok(msg) | Err(msg) => self.ui.status = msg,
+                    }
+                    return true;
+                }
+                "edit.clear" => {
+                    if phase == FirePhase::Press {
+                        match crate::panels::timeline_volume::delete_keyframe_at_playhead(self) {
+                            Ok(Some(msg)) => self.ui.status = msg,
+                            Ok(None) => self.ui.status = tl!("No keyframe at playhead (press Esc to exit Keyframe Edit)").to_string(),
+                            Err(msg) => self.ui.status = msg,
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
         // Backspace in the History panel is its Delete Redoable Actions (it asks first), not the timeline's Clear.
         if self.ui.focused == PanelKind::History && id == "edit.clear" {

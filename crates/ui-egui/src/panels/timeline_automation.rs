@@ -245,44 +245,48 @@ pub(crate) fn header_menu(app: &mut FilmcraftApp, ui: &mut Ui, pane: crate::dock
     }
 
     // Selected-clip playhead keyframe toggle & visible-range navigation.
-    if let Some(clip) = selected_clip
-        && let Some((spec, can_toggle, has_prev, has_next)) = app.session.active_sequence().and_then(|seq| {
-            let tv = if secondary { &app.ui.timeline2 } else { &app.ui.timeline };
-            let spec = timeline_volume::active_lane(tv, seq, clip)?;
-            let (_, it) = seq.find_item(clip)?;
-            let playhead = app.session.playhead();
-            let times = visible_keyframe_times(it, spec);
-            let can_toggle = !locked && playhead_inside_clip(it, playhead);
-            let has_prev = times.iter().any(|&t| t < playhead);
-            let has_next = times.iter().any(|&t| t > playhead);
-            Some((spec, can_toggle, has_prev, has_next))
-        })
+    if let Some(clip) = selected_clip {
+        header_menu_clip_nav(app, ui, secondary, prefix, &label, track, locked, clip);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header_menu_clip_nav(app: &mut FilmcraftApp, ui: &mut Ui, secondary: bool, prefix: &str, label: &str, track: TrackId, locked: bool, clip: ClipId) {
+    let Some((spec, can_toggle, has_prev, has_next)) = app.session.active_sequence().and_then(|seq| {
+        let tv = if secondary { &app.ui.timeline2 } else { &app.ui.timeline };
+        let spec = timeline_volume::active_lane(tv, seq, clip)?;
+        let (_, it) = seq.find_item(clip)?;
+        let playhead = app.session.playhead();
+        let times = visible_keyframe_times(it, spec);
+        let can_toggle = !locked && playhead_inside_clip(it, playhead);
+        let has_prev = times.iter().any(|&t| t < playhead);
+        let has_next = times.iter().any(|&t| t > playhead);
+        Some((spec, can_toggle, has_prev, has_next))
+    }) else {
+        return;
+    };
+    Divider::horizontal().show(ui);
+    let toggle = MenuItem::new(I18N.t(lang(), "Add/Remove Keyframe").to_owned())
+        .enabled(can_toggle)
+        .automation_key(format!("{prefix}.track.{label}.keyframes.toggle"))
+        .show(ui);
+    if toggle.ran
+        && let Err(e) = toggle_clip_keyframe_at_playhead(&mut app.session, track, clip, spec)
     {
-        Divider::horizontal().show(ui);
-        let toggle = MenuItem::new(I18N.t(lang(), "Add/Remove Keyframe").to_owned())
-            .enabled(can_toggle)
-            .automation_key(format!("{prefix}.track.{label}.keyframes.toggle"))
-            .show(ui);
-        if toggle.ran
-            && let Err(e) = toggle_clip_keyframe_at_playhead(&mut app.session, track, clip, spec)
-        {
-            app.ui.status = e;
-        }
-        let prev = MenuItem::new(I18N.t(lang(), "Previous Keyframe").to_owned())
-            .enabled(has_prev)
-            .automation_key(format!("{prefix}.track.{label}.keyframes.prev"))
-            .show(ui);
-        if prev.ran {
-            app.stop_for_scrub();
-            step_clip_keyframe(&mut app.session, clip, spec, false);
-        }
-        let next = MenuItem::new(I18N.t(lang(), "Next Keyframe").to_owned())
-            .enabled(has_next)
-            .automation_key(format!("{prefix}.track.{label}.keyframes.next"))
-            .show(ui);
-        if next.ran {
-            app.stop_for_scrub();
-            step_clip_keyframe(&mut app.session, clip, spec, true);
-        }
+        app.ui.status = e;
+    }
+    let prev = MenuItem::new(I18N.t(lang(), "Previous Keyframe").to_owned())
+        .enabled(has_prev)
+        .automation_key(format!("{prefix}.track.{label}.keyframes.prev"))
+        .show(ui);
+    if prev.ran {
+        app.stop_for_scrub();
+        step_clip_keyframe(&mut app.session, clip, spec, false);
+    }
+    let next =
+        MenuItem::new(I18N.t(lang(), "Next Keyframe").to_owned()).enabled(has_next).automation_key(format!("{prefix}.track.{label}.keyframes.next")).show(ui);
+    if next.ran {
+        app.stop_for_scrub();
+        step_clip_keyframe(&mut app.session, clip, spec, true);
     }
 }

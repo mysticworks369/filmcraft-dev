@@ -317,6 +317,311 @@ pub(crate) fn prune_hidden_keyframe_selection(selection: &mut Vec<crate::state::
     });
 }
 
+/// The active single-clip Keyframe Edit target `(track, clip, spec)` for the focused Timeline pane,
+/// or `None` when the Keyframe Edit light is off or its clip no longer exists.
+pub(crate) fn active_keyframe_edit(app: &crate::FilmcraftApp) -> Option<(TrackId, ClipId, ClipLaneSpec)> {
+    let secondary = app.ui.focused == crate::dock::PanelKind::Timeline2;
+    let tv = if secondary { &app.ui.timeline2 } else { &app.ui.timeline };
+    let clip = tv.keyframe_edit_clip?;
+    let seq = app.session.active_sequence()?;
+    let (track, _) = seq.find_item(clip)?;
+    let spec = active_lane(tv, seq, clip)?;
+    Some((track, clip, spec))
+}
+
+/// Toggle the single-clip Keyframe Edit light in `pane`. When turning on, picks the selected clip
+/// (preferring one under the playhead), or the topmost clip under the playhead if nothing is
+/// selected, ensures its on-clip keyframe curve is visible, and selects it.
+pub(crate) fn toggle_keyframe_edit(app: &mut crate::FilmcraftApp, pane: crate::dock::PanelKind) {
+    let secondary = pane == crate::dock::PanelKind::Timeline2;
+    let already_on = {
+        let tv = if secondary { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
+        tv.keyframe_edit_clip.take().is_some()
+    };
+    if already_on {
+        app.ui.status = tl!("Keyframe Edit OFF").to_string();
+        return;
+    }
+    let playhead = app.session.playhead();
+    let picked = app.session.active_sequence().and_then(|seq| {
+        let sel = &app.session.state.selection;
+        let selected_under = sel.iter().copied().find_map(|c| {
+            let (tr, it) = seq.find_item(c)?;
+            playhead_inside_clip(it, playhead).then_some((tr, c, seq.video_tracks.iter().any(|t| t.id == tr)))
+        });
+        if selected_under.is_some() {
+            return selected_under;
+        }
+        let first_selected = sel.iter().copied().find_map(|c| {
+            let (tr, _) = seq.find_item(c)?;
+            Some((tr, c, seq.video_tracks.iter().any(|t| t.id == tr)))
+        });
+        if first_selected.is_some() {
+            return first_selected;
+        }
+        // Fallback: topmost clip under the playhead (audio or video).
+        seq.video_tracks
+            .iter()
+            .rev()
+            .find_map(|t| t.items.iter().find(|it| playhead_inside_clip(it, playhead)).map(|it| (t.id, it.id, true)))
+            .or_else(|| seq.audio_tracks.iter().find_map(|t| t.items.iter().find(|it| playhead_inside_clip(it, playhead)).map(|it| (t.id, it.id, false))))
+    });
+    let Some((track, clip, is_video)) = picked else {
+        app.ui.status = tl!("Select a clip or move the playhead over one to turn on Keyframe Edit").to_string();
+        return;
+    };
+    let lane_name = {
+        let tv = if secondary { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
+        if is_video {
+            if tv.video_clip_lane(clip) == VideoClipLane::None {
+                tv.video_clip_lanes.insert(clip.0, VideoClipLane::Opacity);
+            }
+            ClipLaneSpec::VideoOpacity.label()
+        } else {
+            // Show the clip's own curve if the track was displaying track automation.
+            tv.track_lanes.remove(&track.0);
+            match tv.audio_clip_lane(clip) {
+                AudioClipLane::Volume => ClipLaneSpec::AudioVolume.label(),
+                AudioClipLane::Panner => ClipLaneSpec::AudioPanner.label(),
+            }
+        }
+    };
+    {
+        let tv = if secondary { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
+        tv.keyframe_edit_clip = Some(clip);
+    }
+    let _ = app.session.execute("timeline.select", json!({"clips": [clip.0]}));
+    app.focus_timeline_pane(pane, None);
+    app.dock_focus = Some(pane);
+    app.ui.status = format!("Keyframe Edit ON ({lane_name}) · ←/→ step frame · Return drop key · ↑/↓ adjust · Del remove · Esc done");
+}
+
+/// Drop a keyframe right at the playhead on the lit clip's active lane (preserving any existing
+/// keyframe on that frame rather than toggling it away).
+pub(crate) fn drop_keyframe_at_playhead(app: &mut crate::FilmcraftApp) -> Result<String, String> {
+    app.stop();
+    let Some((track, clip, spec)) = active_keyframe_edit(app) else {
+        return Err(tl!("Keyframe Edit is off").to_string());
+    };
+    let playhead = app.session.playhead();
+    let (existing, current_val) = {
+        let seq = app.session.active_sequence().ok_or_else(|| "no active sequence".to_string())?;
+        let tr = seq.track(track).ok_or_else(|| "track not found".to_string())?;
+        if tr.locked {
+            return Err(tl!("Track is locked").to_string());
+        }
+        let it = tr.item(clip).ok_or_else(|| "clip not found".to_string())?;
+        if !playhead_inside_clip(it, playhead) {
+            return Err(tl!("Move playhead inside the lit clip to drop a keyframe").to_string());
+        }
+        let rate = seq.settings.frame_rate;
+        let frame = |t: Tick| rate.frame_at(rate.snap_nearest(t));
+        let playhead_frame = frame(playhead);
+        let existing = shown_keys_for(it, spec).find(|(t, _)| frame(*t) == playhead_frame).map(|(_, k)| k.time);
+        (existing, value_of_at(it, spec, playhead))
+    };
+    let lane = spec.label();
+    let val_str = spec.format_tip(current_val);
+    if existing.is_some() {
+        return Ok(format!("{lane} keyframe at playhead ({val_str}) — use ↑/↓ to adjust or Del to remove"));
+    }
+    app.session
+        .execute("effects.addKeyframe", json!({"clip": clip.0, "effect": spec.effect(), "param": spec.param(), "time": playhead.0, "value": current_val}))
+        .map_err(|e| e.to_string())?;
+    Ok(format!("Dropped {lane} keyframe ({val_str})"))
+}
+
+/// Nudge the keyframe at the playhead up or down on the lit clip's active lane. If no keyframe
+/// exists on the playhead's frame yet, drops one right at the playhead with the nudged value.
+pub(crate) fn nudge_keyframe_at_playhead(app: &mut crate::FilmcraftApp, up: bool, coarse: bool) -> Result<String, String> {
+    app.stop();
+    let Some((track, clip, spec)) = active_keyframe_edit(app) else {
+        return Err(tl!("Keyframe Edit is off").to_string());
+    };
+    let playhead = app.session.playhead();
+    let (existing_media, current_val) = {
+        let seq = app.session.active_sequence().ok_or_else(|| "no active sequence".to_string())?;
+        let tr = seq.track(track).ok_or_else(|| "track not found".to_string())?;
+        if tr.locked {
+            return Err(tl!("Track is locked").to_string());
+        }
+        let it = tr.item(clip).ok_or_else(|| "clip not found".to_string())?;
+        if !playhead_inside_clip(it, playhead) {
+            return Err(tl!("Move playhead inside the lit clip to adjust keyframes").to_string());
+        }
+        let rate = seq.settings.frame_rate;
+        let frame = |t: Tick| rate.frame_at(rate.snap_nearest(t));
+        let playhead_frame = frame(playhead);
+        let existing = shown_keys_for(it, spec).find(|(t, _)| frame(*t) == playhead_frame).map(|(_, k)| k.time);
+        (existing, value_of_at(it, spec, playhead))
+    };
+    let step = match (spec, coarse) {
+        (ClipLaneSpec::AudioVolume, false) => 1.5,
+        (ClipLaneSpec::AudioVolume, true) => 6.0,
+        (ClipLaneSpec::AudioPanner, false) => 10.0,
+        (ClipLaneSpec::AudioPanner, true) => 25.0,
+        (ClipLaneSpec::VideoOpacity, false) => 5.0,
+        (ClipLaneSpec::VideoOpacity, true) => 20.0,
+    };
+    let next_val = spec.clamp(current_val + if up { step } else { -step });
+    if let Some(media) = existing_media {
+        app.session
+            .execute("effects.setKeyframe", json!({"clip": clip.0, "effect": spec.effect(), "param": spec.param(), "mediaTime": media.0, "value": next_val}))
+            .map_err(|e| e.to_string())?;
+    } else {
+        app.session
+            .execute("effects.addKeyframe", json!({"clip": clip.0, "effect": spec.effect(), "param": spec.param(), "time": playhead.0, "value": next_val}))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(format!("{}: {}", spec.label(), spec.format_tip(next_val)))
+}
+
+/// Key actions intercepted directly in `raw_input_hook` while single-clip Timeline Keyframe Edit
+/// mode is active, so dock focus or alternate shortcut presets never swallow Return / Up / Down /
+/// Delete while Left / Right keep stepping frames normally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyframeEditKey {
+    Drop,
+    Nudge { up: bool, coarse: bool },
+    Delete,
+    Exit,
+}
+
+fn kf_key_queue_id() -> egui::Id {
+    egui::Id::unique("filmcraft-keyframe-edit-keys")
+}
+
+fn kf_nudge_frame_id() -> egui::Id {
+    egui::Id::unique("filmcraft-keyframe-edit-nudge-frame")
+}
+
+/// Whether single-clip Keyframe Edit consumed an `ArrowUp`/`ArrowDown` nudge on this pass, so
+/// `craft-timeline`'s built-in `NavMove::Up/Down` edit-point jump is ignored on the same frame.
+pub(crate) fn nudged_this_frame(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(kf_nudge_frame_id())) == Some(frame)
+}
+
+/// Intercepts Return, Up/Down (with optional Shift), and Delete/Backspace in `raw_input_hook`
+/// while single-clip Timeline Keyframe Edit is active and no text field has focus. Consumes the
+/// matched key press from `raw_input.events` so nothing else handles it, and queues the action
+/// for [`drain_keyframe_edit_keys`].
+pub(crate) fn intercept_keyframe_edit_keys(app: &crate::FilmcraftApp, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+    if !matches!(app.ui.focused, crate::dock::PanelKind::Timeline | crate::dock::PanelKind::Timeline2)
+        || crate::framework::field_focused(ctx, None)
+        || active_keyframe_edit(app).is_none()
+    {
+        return;
+    }
+    let mut queued: Vec<KeyframeEditKey> = Vec::new();
+    events.retain(|ev| {
+        let egui::Event::Key { key, pressed, repeat, modifiers, .. } = ev else {
+            return true;
+        };
+        if !*pressed || modifiers.command || modifiers.ctrl || modifiers.alt {
+            return true;
+        }
+        let action = match (*key, modifiers.shift) {
+            (egui::Key::Enter, false) if !*repeat => Some(KeyframeEditKey::Drop),
+            (egui::Key::Enter, false) => return false, // ignore key-repeat on Return
+            (egui::Key::ArrowUp, shift) => Some(KeyframeEditKey::Nudge { up: true, coarse: shift }),
+            (egui::Key::ArrowDown, shift) => Some(KeyframeEditKey::Nudge { up: false, coarse: shift }),
+            (egui::Key::Backspace | egui::Key::Delete, false) if !*repeat => Some(KeyframeEditKey::Delete),
+            (egui::Key::Backspace | egui::Key::Delete, false) => return false,
+            (egui::Key::Escape, false) if !*repeat => Some(KeyframeEditKey::Exit),
+            _ => None,
+        };
+        if let Some(a) = action {
+            queued.push(a);
+            false
+        } else {
+            true
+        }
+    });
+    if !queued.is_empty() {
+        ctx.data_mut(|d| {
+            let buf = d.get_temp_mut_or_default::<Vec<KeyframeEditKey>>(kf_key_queue_id());
+            buf.extend(queued);
+        });
+    }
+}
+
+/// Drains and runs any key actions queued by [`intercept_keyframe_edit_keys`] or observed in
+/// `pass_events` (deduplicated per frame so desktop and synthetic input never double-run).
+pub(crate) fn drain_keyframe_edit_keys(app: &mut crate::FilmcraftApp, ctx: &egui::Context) -> Vec<KeyframeEditKey> {
+    let mut actions: Vec<KeyframeEditKey> = ctx.data_mut(|d| {
+        let buf = d.get_temp_mut_or_default::<Vec<KeyframeEditKey>>(kf_key_queue_id());
+        std::mem::take(buf)
+    });
+    if actions.is_empty()
+        && matches!(app.ui.focused, crate::dock::PanelKind::Timeline | crate::dock::PanelKind::Timeline2)
+        && !crate::framework::field_focused(ctx, None)
+        && active_keyframe_edit(app).is_some()
+    {
+        actions = crate::framework::pass_keyframe_edit_keys(ctx);
+    }
+    for &action in &actions {
+        match action {
+            KeyframeEditKey::Drop => match drop_keyframe_at_playhead(app) {
+                Ok(msg) | Err(msg) => app.ui.status = msg,
+            },
+            KeyframeEditKey::Nudge { up, coarse } => {
+                let frame = ctx.cumulative_frame_nr();
+                ctx.data_mut(|d| d.insert_temp(kf_nudge_frame_id(), frame));
+                match nudge_keyframe_at_playhead(app, up, coarse) {
+                    Ok(msg) | Err(msg) => app.ui.status = msg,
+                }
+            }
+            KeyframeEditKey::Delete => match delete_keyframe_at_playhead(app) {
+                Ok(Some(msg)) => app.ui.status = msg,
+                Ok(None) => app.ui.status = tl!("No keyframe at playhead (press Esc to exit Keyframe Edit)").to_string(),
+                Err(msg) => app.ui.status = msg,
+            },
+            KeyframeEditKey::Exit => {
+                if app.ui.focused == crate::dock::PanelKind::Timeline2 {
+                    app.ui.timeline2.keyframe_edit_clip = None;
+                } else {
+                    app.ui.timeline.keyframe_edit_clip = None;
+                }
+                app.ui.status = tl!("Keyframe Edit OFF").to_string();
+            }
+        }
+    }
+    actions
+}
+
+/// Delete the keyframe on the playhead's frame of the lit clip's active lane, returning `Ok(None)`
+/// if no keyframe sits on that frame.
+pub(crate) fn delete_keyframe_at_playhead(app: &mut crate::FilmcraftApp) -> Result<Option<String>, String> {
+    app.stop();
+    let Some((track, clip, spec)) = active_keyframe_edit(app) else {
+        return Ok(None);
+    };
+    let playhead = app.session.playhead();
+    let existing_media = {
+        let seq = app.session.active_sequence().ok_or_else(|| "no active sequence".to_string())?;
+        let tr = seq.track(track).ok_or_else(|| "track not found".to_string())?;
+        if tr.locked {
+            return Err(tl!("Track is locked").to_string());
+        }
+        let it = tr.item(clip).ok_or_else(|| "clip not found".to_string())?;
+        if !playhead_inside_clip(it, playhead) {
+            return Ok(None);
+        }
+        let rate = seq.settings.frame_rate;
+        let frame = |t: Tick| rate.frame_at(rate.snap_nearest(t));
+        let playhead_frame = frame(playhead);
+        shown_keys_for(it, spec).find(|(t, _)| frame(*t) == playhead_frame).map(|(_, k)| k.time)
+    };
+    let Some(media) = existing_media else {
+        return Ok(None);
+    };
+    app.session
+        .execute("effects.deleteKeyframe", json!({"clip": clip.0, "effect": spec.effect(), "param": spec.param(), "mediaTime": media.0}))
+        .map_err(|e| e.to_string())?;
+    Ok(Some(format!("Removed {} keyframe", spec.label())))
+}
+
 /// A level (dB) a Shift drag moves: a keyframe's, named by its media time, or with `None` the one of a clip without any.
 type Level = (Option<Tick>, f64);
 

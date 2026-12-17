@@ -252,6 +252,10 @@ pub struct TimelineView {
     /// `Session::document_epoch` that owns `video_clip_lanes` and `audio_clip_lanes`.
     #[serde(skip)]
     pub clip_lanes_epoch: Option<u64>,
+    /// Single-clip Timeline Keyframe Edit light: when `Some(clip)`, `←/→` step frames, `Return`
+    /// drops a keyframe at the playhead, `↑/↓` nudge its value, `Del` removes it, and `Esc` exits.
+    #[serde(skip)]
+    pub keyframe_edit_clip: Option<filmcraft_project::ClipId>,
 }
 
 impl TimelineView {
@@ -261,6 +265,7 @@ impl TimelineView {
         if self.clip_lanes_epoch != Some(epoch) {
             self.video_clip_lanes.clear();
             self.audio_clip_lanes.clear();
+            self.keyframe_edit_clip = None;
             self.clip_lanes_epoch = Some(epoch);
         }
     }
@@ -380,6 +385,7 @@ impl Default for TimelineView {
             video_clip_lanes: Default::default(),
             audio_clip_lanes: Default::default(),
             clip_lanes_epoch: None,
+            keyframe_edit_clip: None,
         }
     }
 }

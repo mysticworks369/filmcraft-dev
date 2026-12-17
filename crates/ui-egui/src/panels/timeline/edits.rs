@@ -289,7 +289,11 @@ fn intercept_cross_sequence_move(app: &mut FilmcraftApp, ctx: &egui::Context, pa
 fn apply_one(app: &mut FilmcraftApp, ctx: &egui::Context, pane: PanelKind, edit: &TimelineEdit) {
     match edit {
         TimelineEdit::Clip(event) => clip(app, event),
-        TimelineEdit::Playhead(event) => playhead(app, event),
+        TimelineEdit::Playhead(event) => {
+            if !crate::panels::timeline_volume::nudged_this_frame(ctx) {
+                playhead(app, event);
+            }
+        }
         TimelineEdit::WorkArea(event) => work_area(app, event),
         TimelineEdit::MarkerSpan(event) => {
             // The strip drags in ticks; a moved start lands on a frame, as a marker added at the playhead does (#1348).

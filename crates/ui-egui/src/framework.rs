@@ -414,6 +414,29 @@ pub fn take_window_cancel(ctx: &Context) -> bool {
     ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) || with_window_intents(ctx, false, |intents| intents.take(Intent::Cancel))
 }
 
+/// Takes key presses observed by the runtime this pass that belong to single-clip Timeline
+/// Keyframe Edit (`Enter`, `ArrowUp`/`ArrowDown` with optional `Shift`, `Backspace`/`Delete`),
+/// without touching `ArrowLeft`/`ArrowRight` or modified chords.
+pub(crate) fn pass_keyframe_edit_keys(ctx: &Context) -> Vec<crate::panels::timeline_volume::KeyframeEditKey> {
+    use crate::panels::timeline_volume::KeyframeEditKey;
+    let mut out = Vec::new();
+    for (_, ev) in craft::ui::runtime::keys::pass_events(ctx) {
+        let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = ev else { continue };
+        if modifiers.command || modifiers.ctrl || modifiers.alt {
+            continue;
+        }
+        match (key, modifiers.shift) {
+            (Key::Enter, false) if !repeat => out.push(KeyframeEditKey::Drop),
+            (Key::ArrowUp, shift) => out.push(KeyframeEditKey::Nudge { up: true, coarse: shift }),
+            (Key::ArrowDown, shift) => out.push(KeyframeEditKey::Nudge { up: false, coarse: shift }),
+            (Key::Backspace | Key::Delete, false) if !repeat => out.push(KeyframeEditKey::Delete),
+            (Key::Escape, false) if !repeat => out.push(KeyframeEditKey::Exit),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Whether a widget has the keyboard, so the app's shortcuts leave the keys to it: one of the app's own egui widgets
 /// has egui's focus, or a framework stop that types (a text field, a shortcut recorder) has the runtime's. The runtime
 /// also keeps egui's focus on its other stops (a dock tab, a dialog button) and on the canvas registered with

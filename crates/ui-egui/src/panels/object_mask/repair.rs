@@ -65,6 +65,118 @@ fn repair_check(ui: &mut egui::Ui, base: &str, action: &str, label: &str, v: &mu
     }
 }
 
+struct RepairCtx<'a> {
+    ctx: &'a RowCtx<'a>,
+    base: &'a str,
+    k: Option<i64>,
+    target: &'a Value,
+    preview: &'a Option<Option<Result<usize, String>>>,
+}
+
+fn repair_main_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, r: &RepairCtx<'_>, state: &mut Controls, actions: &mut Vec<(String, Value)>) {
+    if let Some(status) = r.preview {
+        let ready = matches!(status, Some(Ok(n)) if *n > 0);
+        let label = if state.original { tl!("Show preview") } else { tl!("Show original") };
+        if repair_button(ui, r.base, "compare", label, ready) {
+            state.original = !state.original;
+        }
+        if repair_button(ui, r.base, "apply", tl!("Apply"), ready) {
+            let mut params = app.session.mask_preview.as_ref().map(|p| p.params.clone()).unwrap_or_default();
+            params["usePreview"] = json!(true);
+            actions.push(("masks.refineRange".into(), params));
+        }
+        if repair_button(ui, r.base, "discard", tl!("Discard"), true) {
+            actions.push(("masks.discardPreview".into(), json!({})));
+        }
+        return;
+    }
+    if let Some(pen) = &mut state.pen {
+        let current = r.k == Some(pen.at) && r.ctx.obj.frames.get(&pen.at) == Some(&pen.original);
+        let save = repair_button(ui, r.base, "save", tl!("Save key"), current && pen.path.len() >= 3);
+        if repair_button(ui, r.base, "remove", tl!("Delete point"), !pen.path.is_empty()) {
+            pen.path.vertices.remove(pen.selected);
+            pen.selected = pen.selected.saturating_sub(1);
+        }
+        let cancel = repair_button(ui, r.base, "cancel", tl!("Cancel"), true);
+        if save {
+            let mut p = r.target.clone();
+            p["op"] = json!(pen.op);
+            p["path"] = path_to_json(&pen.path);
+            actions.push(("masks.correctObject".into(), p));
+        }
+        if save || cancel {
+            state.pen = None;
+        }
+        return;
+    }
+    for (op, label) in [("edit", tl!("Edit points")), ("add", tl!("Add area")), ("erase", tl!("Erase area"))] {
+        if repair_button(ui, r.base, op, label, r.k.is_some())
+            && let Some(at) = r.k
+        {
+            let original = r.ctx.obj.frames[&at].clone();
+            let path = if op == "edit" {
+                let Some(path) = outline(&original) else {
+                    app.ui.status = tl!("No outline here. Use Add area.").into();
+                    continue;
+                };
+                path
+            } else {
+                MaskPath { vertices: Vec::new(), closed: true }
+            };
+            state.pen = Some(Pen { at, op, path, original, selected: 0, handle: 0 });
+            actions.push(("masks.select".into(), r.target.clone()));
+        }
+    }
+}
+
+fn repair_detail_cell(app: &FilmcraftApp, ui: &mut egui::Ui, r: &RepairCtx<'_>, state: &mut Controls, actions: &mut Vec<(String, Value)>) {
+    if let Some(status) = r.preview {
+        match status {
+            None => {
+                Text::new(tl!("Analyzing motion…")).shade(Shade::Muted).show(ui);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Some(Err(e)) => {
+                ui.label(egui::RichText::new(e).color(RED)).on_hover_text(e);
+            }
+            Some(Ok(n)) => {
+                Text::new(format!("{} {n}   ·   {}", tl!("Changed frames"), tl!("Scrub to review"))).shade(Shade::Muted).show(ui);
+            }
+        }
+        return;
+    }
+    if let Some(pen) = &state.pen {
+        let current = r.k == Some(pen.at) && r.ctx.obj.frames.get(&pen.at) == Some(&pen.original);
+        let hint = if !current {
+            tl!("Return to the edit frame or cancel")
+        } else if pen.op == "edit" {
+            tl!("Drag points or their curve handles")
+        } else {
+            tl!("Click for points, drag for curves")
+        };
+        Text::new(hint).shade(Shade::Muted).show(ui);
+        return;
+    }
+    let rate =
+        app.session.active_sequence().and_then(|q| q.find_item(r.ctx.clip)).and_then(|(_, it)| app.session.project.item(it.item)).map(|it| it.frame_rate());
+    let mark = |name: &str, time: Option<i64>| match (time, rate) {
+        (Some(t), Some(rt)) => format!("{name} {}", rt.frame_at(Tick(t))),
+        _ => name.to_owned(),
+    };
+    if repair_button(ui, r.base, "in", &mark(tl!("Start"), state.from), r.k.is_some()) {
+        state.from = r.k;
+    }
+    if repair_button(ui, r.base, "out", &mark(tl!("End"), state.to), r.k.is_some()) {
+        state.to = r.k;
+    }
+    let pinned = r.k.is_some_and(|t| r.ctx.obj.pins.contains_key(&t));
+    if repair_button(ui, r.base, "pin", if pinned { tl!("Unpin") } else { tl!("Pin key") }, r.k.is_some()) {
+        let mut p = r.target.clone();
+        p["op"] = json!(if pinned { "release" } else { "hold" });
+        actions.push(("masks.correctObject".into(), p));
+    }
+}
+
 pub(super) fn row_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, ctx: &RowCtx<'_>, kind: ObjectRowKind, actions: &mut Vec<(String, Value)>) {
     if ctx.obj.frames.is_empty() {
         return;
@@ -76,179 +188,73 @@ pub(super) fn row_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, ctx: &RowCtx<'
     let target = json!({"clip":ctx.clip.0,"effect":ctx.effect_idx,"mask":ctx.mask_idx,"tick":k});
     let base = format!("effectControls.{}.mask{}.repair", ctx.effect.effect, ctx.mask_idx);
     let preview = app.session.mask_preview.as_ref().filter(|p| p.matches(&app.session, sel)).map(|p| p.status());
+    let r = RepairCtx { ctx, base: &base, k, target: &target, preview: &preview };
 
     Row::new().show(ui, |ui, _| match kind {
-        ObjectRowKind::RepairMain => {
-            if let Some(status) = &preview {
-                let ready = matches!(status, Some(Ok(n)) if *n > 0);
-                let label = if state.original { tl!("Show preview") } else { tl!("Show original") };
-                if repair_button(ui, &base, "compare", label, ready) {
-                    state.original = !state.original;
-                }
-                if repair_button(ui, &base, "apply", tl!("Apply"), ready) {
-                    let mut params = app.session.mask_preview.as_ref().map(|p| p.params.clone()).unwrap_or_default();
-                    params["usePreview"] = json!(true);
-                    actions.push(("masks.refineRange".into(), params));
-                }
-                if repair_button(ui, &base, "discard", tl!("Discard"), true) {
-                    actions.push(("masks.discardPreview".into(), json!({})));
-                }
-            } else if let Some(pen) = &mut state.pen {
-                let current = k == Some(pen.at) && ctx.obj.frames.get(&pen.at) == Some(&pen.original);
-                let save = repair_button(ui, &base, "save", tl!("Save key"), current && pen.path.len() >= 3);
-                if repair_button(ui, &base, "remove", tl!("Delete point"), !pen.path.is_empty()) {
-                    pen.path.vertices.remove(pen.selected);
-                    pen.selected = pen.selected.saturating_sub(1);
-                }
-                let cancel = repair_button(ui, &base, "cancel", tl!("Cancel"), true);
-                if save {
-                    let mut p = target.clone();
-                    p["op"] = json!(pen.op);
-                    p["path"] = path_to_json(&pen.path);
-                    actions.push(("masks.correctObject".into(), p));
-                }
-                if save || cancel {
-                    state.pen = None;
-                }
-            } else {
-                for (op, label) in [("edit", tl!("Edit points")), ("add", tl!("Add area")), ("erase", tl!("Erase area"))] {
-                    if repair_button(ui, &base, op, label, k.is_some())
-                        && let Some(at) = k
-                    {
-                        let original = ctx.obj.frames[&at].clone();
-                        let path = if op == "edit" {
-                            let Some(path) = outline(&original) else {
-                                app.ui.status = tl!("No outline here. Use Add area.").into();
-                                continue;
+        ObjectRowKind::RepairMain => repair_main_cell(app, ui, &r, &mut state, actions),
+        ObjectRowKind::RepairDetail => repair_detail_cell(app, ui, &r, &mut state, actions),
+        ObjectRowKind::RepairNav if state.pen.is_none() && preview.is_none() && !ctx.obj.pins.is_empty() => {
+            let keys = app
+                .session
+                .active_sequence()
+                .and_then(|q| q.find_item(ctx.clip))
+                .map(|(_, it)| {
+                    let speed = it.speed.abs().max(1e-6);
+                    let mut times = ctx
+                        .obj
+                        .pins
+                        .keys()
+                        .filter(|&&time| Some(time) != k)
+                        .map(|&time| {
+                            let rel = if it.reverse {
+                                Tick((((it.source_out().0 - time - 1) as f64) / speed).round() as i64)
+                            } else {
+                                Tick((((time - it.source_in.0) as f64) / speed).round() as i64)
                             };
-                            path
-                        } else {
-                            MaskPath { vertices: Vec::new(), closed: true }
-                        };
-                        state.pen = Some(Pen { at, op, path, original, selected: 0, handle: 0 });
-                        actions.push(("masks.select".into(), target.clone()));
-                    }
+                            it.start + rel
+                        })
+                        .filter(|&time| time >= it.start && time < it.end())
+                        .collect::<Vec<_>>();
+                    times.sort_unstable();
+                    times
+                })
+                .unwrap_or_default();
+            let now = app.session.playhead();
+            let prev = keys.iter().rev().find(|&&v| v < now);
+            let next = keys.iter().find(|&&v| v > now);
+            for (action, label, time) in [("previous", tl!("Previous key"), prev), ("next", tl!("Next key"), next)] {
+                if repair_button(ui, &base, action, label, time.is_some())
+                    && let Some(t) = time
+                {
+                    actions.push(("playhead.set".into(), json!({"time": t.0})));
                 }
             }
         }
-        ObjectRowKind::RepairDetail => {
-            if let Some(status) = &preview {
-                match status {
-                    None => {
-                        Text::new(tl!("Analyzing motion…")).shade(Shade::Muted).show(ui);
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
-                    }
-                    Some(Err(e)) => {
-                        ui.label(egui::RichText::new(e).color(RED)).on_hover_text(e);
-                    }
-                    Some(Ok(n)) => {
-                        Text::new(format!("{} {n}   ·   {}", tl!("Changed frames"), tl!("Scrub to review"))).shade(Shade::Muted).show(ui);
-                    }
-                }
-            } else if let Some(pen) = &state.pen {
-                let current = k == Some(pen.at) && ctx.obj.frames.get(&pen.at) == Some(&pen.original);
-                let hint = if !current {
-                    tl!("Return to the edit frame or cancel")
-                } else if pen.op == "edit" {
-                    tl!("Drag points or their curve handles")
-                } else {
-                    tl!("Click for points, drag for curves")
-                };
-                Text::new(hint).shade(Shade::Muted).show(ui);
+        ObjectRowKind::RepairOptions if state.pen.is_none() && preview.is_none() => {
+            repair_check(ui, &base, "holes", tl!("Fill holes"), &mut state.holes);
+            repair_check(ui, &base, "smooth", tl!("Smooth"), &mut state.smooth);
+            repair_check(ui, &base, "temporal", tl!("Temporal"), &mut state.temporal);
+        }
+        ObjectRowKind::RepairRun if state.pen.is_none() && preview.is_none() => {
+            let can_join = ctx.mask_idx > 0 && ctx.effect.masks[..=ctx.mask_idx].iter().all(|m| m.mode == MaskMode::Add && !m.inverted && m.object.is_some());
+            let ready = matches!((state.from, state.to), (Some(a), Some(b)) if a != b && ctx.obj.frames.range(a.min(b)..=a.max(b)).take(3).count() == 3);
+            if repair_button(ui, &base, "preview", tl!("Preview range"), ready) {
+                actions.push(("masks.select".into(), target.clone()));
+                state.original = false;
+                let mut p = target.clone();
+                p["fromTick"] = json!(state.from.min(state.to));
+                p["toTick"] = json!(state.from.max(state.to));
+                p["smooth"] = json!(state.smooth);
+                p["holes"] = json!(state.holes);
+                p["temporal"] = json!(state.temporal);
+                p["seam"] = json!(if can_join && state.seam { 4 } else { 0 });
+                p["background"] = json!(!cfg!(target_arch = "wasm32"));
+                actions.push(("masks.previewRange".into(), p));
+            }
+            if can_join {
+                repair_check(ui, &base, "join", tl!("Join seams"), &mut state.seam);
             } else {
-                let rate = app
-                    .session
-                    .active_sequence()
-                    .and_then(|q| q.find_item(ctx.clip))
-                    .and_then(|(_, it)| app.session.project.item(it.item))
-                    .map(|it| it.frame_rate());
-                let mark = |name: &str, time: Option<i64>| match (time, rate) {
-                    (Some(t), Some(r)) => format!("{name} {}", r.frame_at(Tick(t))),
-                    _ => name.to_owned(),
-                };
-                if repair_button(ui, &base, "in", &mark(tl!("Start"), state.from), k.is_some()) {
-                    state.from = k;
-                }
-                if repair_button(ui, &base, "out", &mark(tl!("End"), state.to), k.is_some()) {
-                    state.to = k;
-                }
-                let pinned = k.is_some_and(|t| ctx.obj.pins.contains_key(&t));
-                if repair_button(ui, &base, "pin", if pinned { tl!("Unpin") } else { tl!("Pin key") }, k.is_some()) {
-                    let mut p = target.clone();
-                    p["op"] = json!(if pinned { "release" } else { "hold" });
-                    actions.push(("masks.correctObject".into(), p));
-                }
-            }
-        }
-        ObjectRowKind::RepairNav => {
-            if state.pen.is_none() && preview.is_none() && !ctx.obj.pins.is_empty() {
-                let keys = app
-                    .session
-                    .active_sequence()
-                    .and_then(|q| q.find_item(ctx.clip))
-                    .map(|(_, it)| {
-                        let speed = it.speed.abs().max(1e-6);
-                        let mut times = ctx
-                            .obj
-                            .pins
-                            .keys()
-                            .filter(|&&time| Some(time) != k)
-                            .map(|&time| {
-                                let rel = if it.reverse {
-                                    Tick((((it.source_out().0 - time - 1) as f64) / speed).round() as i64)
-                                } else {
-                                    Tick((((time - it.source_in.0) as f64) / speed).round() as i64)
-                                };
-                                it.start + rel
-                            })
-                            .filter(|&time| time >= it.start && time < it.end())
-                            .collect::<Vec<_>>();
-                        times.sort_unstable();
-                        times
-                    })
-                    .unwrap_or_default();
-                let now = app.session.playhead();
-                let prev = keys.iter().rev().find(|&&v| v < now);
-                let next = keys.iter().find(|&&v| v > now);
-                for (action, label, time) in [("previous", tl!("Previous key"), prev), ("next", tl!("Next key"), next)] {
-                    if repair_button(ui, &base, action, label, time.is_some())
-                        && let Some(t) = time
-                    {
-                        actions.push(("playhead.set".into(), json!({"time": t.0})));
-                    }
-                }
-            }
-        }
-        ObjectRowKind::RepairOptions => {
-            if state.pen.is_none() && preview.is_none() {
-                repair_check(ui, &base, "holes", tl!("Fill holes"), &mut state.holes);
-                repair_check(ui, &base, "smooth", tl!("Smooth"), &mut state.smooth);
-                repair_check(ui, &base, "temporal", tl!("Temporal"), &mut state.temporal);
-            }
-        }
-        ObjectRowKind::RepairRun => {
-            if state.pen.is_none() && preview.is_none() {
-                let can_join =
-                    ctx.mask_idx > 0 && ctx.effect.masks[..=ctx.mask_idx].iter().all(|m| m.mode == MaskMode::Add && !m.inverted && m.object.is_some());
-                let ready = matches!((state.from, state.to), (Some(a), Some(b)) if a != b && ctx.obj.frames.range(a.min(b)..=a.max(b)).take(3).count() == 3);
-                if repair_button(ui, &base, "preview", tl!("Preview range"), ready) {
-                    actions.push(("masks.select".into(), target.clone()));
-                    state.original = false;
-                    let mut p = target.clone();
-                    p["fromTick"] = json!(state.from.min(state.to));
-                    p["toTick"] = json!(state.from.max(state.to));
-                    p["smooth"] = json!(state.smooth);
-                    p["holes"] = json!(state.holes);
-                    p["temporal"] = json!(state.temporal);
-                    p["seam"] = json!(if can_join && state.seam { 4 } else { 0 });
-                    p["background"] = json!(!cfg!(target_arch = "wasm32"));
-                    actions.push(("masks.previewRange".into(), p));
-                }
-                if can_join {
-                    repair_check(ui, &base, "join", tl!("Join seams"), &mut state.seam);
-                } else {
-                    Text::new(format!("{} {}", ctx.obj.pins.len(), tl!("pinned"))).shade(Shade::Muted).show(ui);
-                }
+                Text::new(format!("{} {}", ctx.obj.pins.len(), tl!("pinned"))).shade(Shade::Muted).show(ui);
             }
         }
         _ => {}

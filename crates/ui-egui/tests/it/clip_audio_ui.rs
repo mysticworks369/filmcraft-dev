@@ -587,3 +587,83 @@ fn settings_all_tracks_height_controls_resize_both_halves() {
     let (vs, as_) = (d.harness.state().ui.timeline.video_track_h, d.harness.state().ui.timeline.audio_track_h);
     assert!(vs > 200.0 && (vs - as_).abs() < 0.5, "slider covers full height range up to MAX_TRACK_H: {vs}/{as_}");
 }
+
+/// Single-clip Timeline Keyframe Edit light: click light ON -> Left/Right step playhead
+/// frame-by-frame, Return drops a keyframe at the playhead, Up/Down (and Shift+Up/Down) adjust
+/// its value (auto-dropping if needed), Backspace removes only the keyframe (never the clip),
+/// mouse dragging on the curve works alongside it, and Esc exits the mode.
+#[test]
+fn single_clip_keyframe_edit_keyboard_and_mouse_workflow() {
+    let (mut d, pair) = Driver::demo(&[]);
+    let start = d.item(pair.audio).start;
+    let frame = d.harness.state().session.sequence_rate().frame_duration();
+    d.exec("timeline.select", json!({"clips": [pair.audio]}));
+    d.exec("playhead.set", json!({"time": (start + frame * 2).0}));
+    d.frames(3);
+
+    // 1. Click Keyframe Edit light ON in Timeline toolbar.
+    d.click("timeline.toggle.keyframeEdit");
+    assert_eq!(d.harness.state().ui.timeline.keyframe_edit_clip, Some(ClipId(pair.audio)));
+
+    // 2. Right arrow steps the playhead forward 1 frame (NOT jumping between keyframes).
+    let ph_before = d.harness.state().session.playhead();
+    d.ok("ui.key", json!({"key": "ArrowRight"}));
+    d.frames(2);
+    assert_eq!(d.harness.state().session.playhead(), ph_before + frame, "Right arrow steps 1 frame");
+
+    // 3. Return drops a keyframe right at the playhead.
+    d.ok("ui.key", json!({"key": "Enter"}));
+    d.frames(3);
+    assert_eq!(
+        d.level(pair.audio).1.len(),
+        1,
+        "Return dropped a keyframe at the playhead (status={:?}, focused={:?}, kf={:?})",
+        d.harness.state().ui.status,
+        d.harness.state().ui.focused,
+        d.harness.state().ui.timeline.keyframe_edit_clip
+    );
+    let v0 = d.level(pair.audio).1[0].1;
+
+    // 4. Up arrow nudges that keyframe up; Shift+Down nudges it down further.
+    d.ok("ui.key", json!({"key": "ArrowUp"}));
+    d.frames(2);
+    let v_up = d.level(pair.audio).1[0].1;
+    assert!(v_up > v0 + 1.0, "Up nudged volume up: {v0} -> {v_up}");
+
+    d.ok("ui.key", json!({"key": "Shift+ArrowDown"}));
+    d.frames(2);
+    let v_dn = d.level(pair.audio).1[0].1;
+    assert!(v_dn < v_up - 4.0, "Shift+Down nudged volume down coarsely: {v_up} -> {v_dn}");
+
+    // 5. Step forward and press Down directly -> auto-drops a 2nd keyframe at the new frame.
+    d.ok("ui.key", json!({"key": "ArrowRight"}));
+    d.frames(2);
+    d.ok("ui.key", json!({"key": "ArrowDown"}));
+    d.frames(2);
+    assert_eq!(d.level(pair.audio).1.len(), 2, "Up/Down auto-dropped a 2nd keyframe at the new frame");
+
+    // 6. Backspace removes ONLY the keyframe at the playhead, keeping the clip intact.
+    d.ok("ui.key", json!({"key": "Backspace"}));
+    d.frames(3);
+    assert_eq!(
+        d.level(pair.audio).1.len(),
+        1,
+        "Backspace removed the keyframe at the playhead (status={:?}, ph={:?}, kfs={:?})",
+        d.harness.state().ui.status,
+        d.harness.state().session.playhead(),
+        d.level(pair.audio).1
+    );
+    assert!(d.harness.state().session.active_sequence().unwrap().find_item(ClipId(pair.audio)).is_some(), "clip stays intact");
+
+    // 7. Mouse drag on the remaining keyframe diamond works right alongside keyboard mode.
+    let kf_before = d.level(pair.audio).1[0].1;
+    let kf_pos = centre(d.rect(&format!("timeline.clip.{}.volume.kf.0", pair.audio)));
+    d.drag(kf_pos, (0.0, -12.0));
+    let kf_after = d.level(pair.audio).1[0].1;
+    assert!(kf_after > kf_before + 0.5, "mouse drag works while Keyframe Edit is on: {kf_before} -> {kf_after}");
+
+    // 8. Escape turns Keyframe Edit light OFF cleanly.
+    d.ok("ui.key", json!({"key": "Escape"}));
+    d.frames(2);
+    assert_eq!(d.harness.state().ui.timeline.keyframe_edit_clip, None, "Escape exits Keyframe Edit mode");
+}

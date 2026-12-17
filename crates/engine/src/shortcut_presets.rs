@@ -88,6 +88,7 @@ pub const PREMIERE: &[Entry] = &[
     ("edit.clear", "Backspace", "Timeline"),
     ("edit.rippleDelete", "Shift+Delete", ""),
     ("edit.rippleDelete", "Alt+Backspace", "Timeline"),
+    ("edit.rippleDelete", "Shift+Backspace", "Timeline"),
     ("edit.duplicate", "Cmd+Shift+/", ""),
     ("edit.selectAll", "Cmd+A", ""),
     ("edit.deselectAll", "Cmd+Shift+A", ""),

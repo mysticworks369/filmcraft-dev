@@ -305,6 +305,11 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
     {
         let tv = if secondary { &mut app.ui.timeline2 } else { &mut app.ui.timeline };
         refit_after_first_clip(tv, seq.duration().seconds() <= 0.0);
+        if let Some(clip) = tv.keyframe_edit_clip
+            && seq.find_item(clip).is_none()
+        {
+            tv.keyframe_edit_clip = None;
+        }
     }
     let tip = if secondary { app.tl2.preview.tip() } else { app.tl.preview.tip().or_else(|| fades::active_tip(&ctx, seq)) };
     let palette = label_palette(app);
@@ -331,6 +336,7 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
         (split.video_in, split.video_out) = (seq.split.video_in, seq.split.video_out);
         (split.audio_in, split.audio_out) = (seq.split.audio_in, seq.split.audio_out);
         let nest_on = !shared.session.state.sequences_as_clips;
+        let kf_edit_on = tv.keyframe_edit_clip.is_some();
         // A sequence with no saved view is fitted when it is first shown.
         let fit = tv.fit_requested;
         let bands = match &shared.cross_drag {
@@ -360,7 +366,7 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
                     .divider(tv.split)
                     .content(move |cx, face, visible, info| clips::paint(shared, cx, face, visible, info, pane, seq_id))
                     .wheel_scroll(wheel)
-                    .toolbar_lead(move |ui: &mut egui::Ui| vec![toolbar::nest(ui, nest_on)])
+                    .toolbar_lead(move |ui: &mut egui::Ui| vec![toolbar::nest(ui, nest_on), toolbar::keyframe_edit(ui, kf_edit_on, pane_key)])
                     .split_marks(split)
                     .render_bar(&render_bar)
                     .work_area_tooltip(work_area_tip(seq))
@@ -412,7 +418,7 @@ pub fn show_pane(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: Pa
         tl.laid_out = Some(seq_id);
     }
     if let Some(toolbar) = &output.toolbar {
-        toolbar::after(app, ui.ctx(), toolbar);
+        toolbar::after(app, ui.ctx(), toolbar, pane);
         toolbar::settings(app, ui, &toolbar.settings, pane);
     }
     if let Some(error) = &output.timecode_error {
