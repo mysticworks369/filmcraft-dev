@@ -129,7 +129,7 @@ pub fn path_to_json(p: &MaskPath) -> Value {
 }
 
 /// Resolve the target clip (and its source size in pixels).
-fn target_clip(s: &Session, p: &Value) -> Result<ClipId> {
+pub(crate) fn target_clip(s: &Session, p: &Value) -> Result<ClipId> {
     if let Some(c) = clip_p(p, "clip") {
         return Ok(c);
     }
@@ -145,7 +145,7 @@ fn target_clip(s: &Session, p: &Value) -> Result<ClipId> {
         .ok_or_else(|| bad("masks", "select a video clip (or pass `clip`)"))
 }
 
-fn effect_index(effects: &[EffectInstance], v: Option<&Value>, sel: Option<MaskSel>, clip: ClipId) -> Option<usize> {
+pub(crate) fn effect_index(effects: &[EffectInstance], v: Option<&Value>, sel: Option<MaskSel>, clip: ClipId) -> Option<usize> {
     match v {
         Some(Value::Number(n)) => n.as_u64().map(|n| n as usize).filter(|i| *i < effects.len()),
         Some(Value::String(id)) => effects.iter().position(|e| &e.effect == id),

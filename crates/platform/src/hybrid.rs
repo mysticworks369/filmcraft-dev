@@ -213,6 +213,28 @@ impl VideoDecoder for HybridDecoder {
         }
     }
 
+    fn decode_discard(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
+        if let Some(sw) = self.sw.as_mut() {
+            let frames = sw.decode_discard(sample, pts)?;
+            return Ok(self.merge(frames));
+        }
+        self.remember(sample, pts);
+        if self.parameter_sets_changed(sample) {
+            return self.fall_back(CodecError::Decode("in-band parameter sets differ from the sample entry".into()));
+        }
+        let Some(hw) = self.hw.as_mut() else {
+            return Err(CodecError::Decode("no decoder".into()));
+        };
+        match hw.decode_discard(sample, pts) {
+            Ok(out) => {
+                filmcraft_codecs::hw::note_hw_frames(out.len());
+                self.note_emitted(&out);
+                Ok(out)
+            }
+            Err(e) => self.fall_back(e),
+        }
+    }
+
     fn flush(&mut self) -> Vec<DecodedFrame> {
         if let Some(hw) = self.hw.as_mut() {
             let out = hw.flush();

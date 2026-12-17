@@ -20,6 +20,10 @@ impl FilmcraftApp {
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(restore));
         }
+        // The monitor owns Escape while a correction curve is being drawn.
+        if crate::panels::object_mask::editing(self, ctx) && crate::framework::escape_pressed(ctx) {
+            return;
+        }
         // Esc cancels a dynamic trim in progress.
         if self.session.trim_play.dynamic.is_some() && crate::framework::take_window_cancel(ctx) {
             let _ = self.session.execute("trim.cancelDynamic", json!({}));

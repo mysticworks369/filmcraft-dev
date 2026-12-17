@@ -1,0 +1,41 @@
+[package]
+name = "filmcraft-segment"
+description = "FilmCraft object masking: SAM 2.1 Hiera model catalogue and downloader, pure-Rust SAM 2.1 inference and memory-bank video tracking (candle), prompt encoders (points, box, lasso), and edge-aware guided filtering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# SAM 2.1 inference via candle (pure Rust). Off by default (and in wasm builds).
+sam2 = ["dep:candle-core", "dep:candle-nn", "dep:serde_json"]
+color-check = ["dep:opencv", "sam2"]
+# Model downloads over HTTPS (pure-Rust TLS: rustls + RustCrypto, OS certificate verification).
+download = ["dep:ureq", "dep:rustls", "dep:rustls-rustcrypto"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true }
+sha2 = "0.10"
+candle-core = { version = "0.9", default-features = false, optional = true }
+candle-nn = { version = "0.9", default-features = false, optional = true }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"], optional = true }
+rustls = { version = "0.23", default-features = false, optional = true }
+rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+
+opencv = { version = "0.96", optional = true, default-features = false, features = ["imgproc", "video", "clang-runtime"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+candle-nn = { version = "0.9", default-features = false, optional = true, features = ["metal"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[[example]]
+name = "sam2_smoke"
+required-features = ["sam2", "download"]

@@ -147,10 +147,9 @@ fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_sav
     // 5. Drag take straight onto Timeline (V1, past existing clips).
     let before_clips: usize = d.app().session.active_sequence().unwrap().all_tracks().map(|t| t.items.len()).sum();
     let card = d.rect(&format!("storyboard.take.3.{}", item_3a.0));
-    let tl = d.app().tl.layout.clone().expect("timeline layout");
-    let v1 = tl.rows.iter().find(|r| r.kind == filmcraft_project::TrackKind::Video && r.index == 0).expect("V1 row");
-    let drop_x = (v1.rect.max.x - 40.0).max(v1.rect.min.x + 20.0);
-    let drop_y = v1.rect.center().y;
+    let v1 = d.app().tl.rows.iter().rev().find(|r| r.kind == craft::timeline::TrackKind::Video && r.visible.is_positive()).expect("V1 row").visible;
+    let drop_x = (v1.max.x - 40.0).max(v1.min.x + 20.0);
+    let drop_y = v1.center().y;
     d.ok(
         "ui.drag",
         json!({

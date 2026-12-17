@@ -408,6 +408,9 @@ fn show_body(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, clips: &[(Cl
                             rows::RowContent::MaskGroup { .. } if matches!(cell, Cell::Trailing) => {
                                 crate::panels::masks::mask_cell(app, ui, *clip, content);
                             }
+                            rows::RowContent::ObjectMask { effect, mask, kind } if matches!(cell, Cell::Content) => {
+                                crate::panels::object_mask::row_cell(app, ui, *clip, *effect, *mask, *kind);
+                            }
                             rows::RowContent::Param { effect, mask, param } | rows::RowContent::Detail { effect, mask, param, .. } => {
                                 let Some(e) = item.effects.get(*effect) else { continue };
                                 let pd = if mask.is_some() {

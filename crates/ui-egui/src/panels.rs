@@ -49,6 +49,7 @@ pub mod motion_path;
 pub mod multicam;
 pub(crate) mod new_project;
 pub mod notes;
+pub mod object_mask;
 pub mod panel_state;
 pub mod presets;
 pub mod project;

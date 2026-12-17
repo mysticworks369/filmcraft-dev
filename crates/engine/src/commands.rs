@@ -4571,6 +4571,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::proxies::commands());
     v.extend(crate::project_manager::commands());
     v.extend(crate::masks::commands());
+    v.extend(crate::object_mask::commands());
     v.extend(crate::stabilizer::commands());
     #[cfg(not(target_arch = "wasm32"))]
     v.extend([
@@ -6120,6 +6121,7 @@ fn new_project(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     crate::masks::discard_jobs(s);
+    crate::object_mask::discard_jobs(s);
     if path.is_some() {
         // as opening the file does
         install_project(s, project, path.clone(), true);
@@ -6224,6 +6226,7 @@ fn install_loaded(s: &mut Session, path: &str, discard: bool, loaded: filmcraft_
     // and it stays unsaved
     let backed = snapshot.is_none() || s.services.file_size(path).is_ok();
     crate::masks::discard_jobs(s);
+    crate::object_mask::discard_jobs(s);
     install_with_migration(s, loaded.project, Some(path.to_string()), backed, before_change);
     if let Some(view) = loaded.view {
         s.restore_project_view(view);

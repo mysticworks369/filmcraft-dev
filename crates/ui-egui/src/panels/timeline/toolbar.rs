@@ -173,12 +173,7 @@ pub(crate) fn settings(app: &mut FilmcraftApp, ui: &mut Ui, opener: &Response, p
                     tv.video_track_h = (tv.video_track_h - HEIGHT_STEP).clamp(MIN_TRACK_H, MAX_TRACK_H);
                     tv.audio_track_h = (tv.audio_track_h - HEIGHT_STEP).clamp(MIN_TRACK_H, MAX_TRACK_H);
                 }
-                if Button::new("+")
-                    .tooltip(tl!("Grow all tracks"))
-                    .variant(Variant::GHOST)
-                    .automation_key(format!("{prefix}.trackHeight.plus"))
-                    .show(ui)
-                    .clicks
+                if Button::new("+").tooltip(tl!("Grow all tracks")).variant(Variant::GHOST).automation_key(format!("{prefix}.trackHeight.plus")).show(ui).clicks
                     > 0
                 {
                     tv.video_track_h = (tv.video_track_h + HEIGHT_STEP).clamp(MIN_TRACK_H, MAX_TRACK_H);

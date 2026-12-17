@@ -384,6 +384,14 @@ fn picture_canvas(app: &mut FilmcraftApp, ui: &mut egui::Ui, picture: PicturePas
                 let interactive = app.ui.tool != crate::state::Tool::Hand && app.mask_pen.is_none();
                 path.canvas_controls(app, ui, &view, interactive);
             }
+            if which == Which::Program
+                && !reference
+                && !cinema
+                && !armed
+                && let (Some(view), Some(pic)) = (path_view, picture_rect)
+            {
+                crate::panels::object_mask::canvas_controls(app, ui, &view, pic);
+            }
             if mv.safe_margins && !reference && !cinema {
                 SafeMargins::new(tl!("Safe Margins")).cross().show_at(ui, body.rect);
             }

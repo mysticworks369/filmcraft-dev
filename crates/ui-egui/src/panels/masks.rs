@@ -41,7 +41,7 @@ pub(crate) fn start_pen(app: &mut FilmcraftApp, clip: ClipId, effect: usize) {
 /// Clip pixels to Program document points where the render places them at `time` (Motion, and Auto Reframe's cover): square-pixel document coordinates
 /// (frame width × pixel aspect, as `graphics::visible_layers` takes them). `None` without a frame, or while the
 /// Motion collapses the clip, which then takes no edits.
-fn clip_to_doc(app: &FilmcraftApp, item: &TrackItem, time: Tick) -> Option<craft::behavior::kurbo::Affine> {
+pub(crate) fn clip_to_doc(app: &FilmcraftApp, item: &TrackItem, time: Tick) -> Option<craft::behavior::kurbo::Affine> {
     use crate::panels::{monitor::Which, monitor_view};
     use craft::behavior::kurbo::Affine;
 
@@ -97,6 +97,9 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui) {
         return;
     }
     let Some(mask) = item.effects.get(sel.effect).and_then(|e| e.masks.get(sel.mask)) else { return };
+    if mask.is_object() {
+        return;
+    }
     let mt = item.effect_time_at(ph);
     let Some(to_doc) = clip_to_doc(app, &item, mt) else { return };
     let path = mask.path_at(mt);
@@ -406,13 +409,17 @@ pub(crate) fn mask_rows(
     for (k, mask) in e.masks.iter().enumerate() {
         let open = !app.ui.collapsed_fx.contains(&format!("mask:{}:{idx}:{k}", clip.0));
         let selected = app.session.state.selected_mask == Some(filmcraft_engine::masks::MaskSel { clip, effect: idx, mask: k });
-        let path = mask.path_at(mt);
-        let glyph = if path.vertices.iter().all(|v| v.is_corner()) {
-            "rectangle"
-        } else if path.len() == 4 {
-            "circle"
+        let glyph = if mask.is_object() {
+            "sparkle_filled"
         } else {
-            "pen_tool"
+            let path = mask.path_at(mt);
+            if path.vertices.iter().all(|v| v.is_corner()) {
+                "rectangle"
+            } else if path.len() == 4 {
+                "circle"
+            } else {
+                "pen_tool"
+            }
         };
         let content = RowContent::MaskGroup { effect: idx, mask: k };
         b.infos.push(
@@ -426,7 +433,13 @@ pub(crate) fn mask_rows(
         if !open {
             continue;
         }
+        if let Some(obj) = &mask.object {
+            crate::panels::object_mask::effect_rows(app, b, clip, idx, k, obj, mt);
+        }
         for pd in filmcraft_project::mask::mask_param_defs() {
+            if mask.is_object() && pd.id == "path" {
+                continue;
+            }
             rows::param_row(app, b, ParamAt { clip, it, idx, e, mask: Some(k), pd }, mt);
         }
         let content = RowContent::MaskInverted { effect: idx, mask: k };
@@ -482,6 +495,18 @@ pub(crate) fn mask_cell(app: &mut FilmcraftApp, ui: &mut egui::Ui, clip: ClipId,
                     } else {
                         start_pen(app, clip, idx);
                     }
+                }
+                let obj_label = tl!("Create AI Object Mask (SAM 2.1)");
+                if IconButton::new(IconId::new("sparkle_filled"))
+                    .label(obj_label.to_string())
+                    .tooltip(obj_label)
+                    .automation_key(format!("{base}.mask.object"))
+                    .show(ui)
+                    .clicks
+                    > 0
+                    && let Err(err) = app.session.execute("masks.addObject", json!({"clip": clip.0, "effect": idx}))
+                {
+                    app.ui.status = err.to_string();
                 }
             });
         }

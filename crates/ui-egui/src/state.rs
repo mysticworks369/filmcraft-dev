@@ -819,6 +819,9 @@ pub struct UiState {
     /// Effect Controls: the mask path's selected vertices.
     #[serde(skip)]
     pub mask_vertices: craft::draw::ui::pen::PathSelection,
+    /// Active prompt tool for SAM 2.1 Object Masking on the Program monitor.
+    #[serde(default)]
+    pub object_mask_tool: ObjectMaskTool,
     /// Color Grading: the curve channel, the reference to match and the face detection toggle.
     #[serde(skip)]
     pub lumetri: LumetriView,
@@ -1021,6 +1024,7 @@ impl Default for UiState {
             graph_ranges: Default::default(),
             keyframe_zoom: None,
             mask_vertices: Default::default(),
+            object_mask_tool: ObjectMaskTool::default(),
             lumetri: LumetriView::default(),
             caption_track: None,
             caption_followed: None,
@@ -1066,6 +1070,17 @@ pub struct ClipDialogDraft {
     pub info: serde_json::Value,
     #[serde(default)]
     pub error: String,
+}
+
+/// Interactive prompt tool for SAM 2.1 Object Masks on the Program monitor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectMaskTool {
+    #[default]
+    AddClick,
+    SubtractClick,
+    Box,
+    Lasso,
 }
 
 /// Save Preset dialog (Effect Controls ▸ right-click an effect ▸ Save Preset…).

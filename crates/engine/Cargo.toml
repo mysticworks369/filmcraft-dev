@@ -17,6 +17,11 @@ whisper = ["craft-asr/candle"]
 speech-download = ["craft-asr/download"]
 # Natural voices for Text to Speech: Kokoro-82M on candle (CPU) and their download.
 neural-voices = ["filmcraft-tts/kokoro", "filmcraft-tts/download", "speech-download"]
+# AI Object Masking with SAM 2.1 (candle, CPU). Off by default and in wasm builds.
+sam2-color-check = ["sam2", "filmcraft-segment/color-check"]
+sam2 = ["filmcraft-segment/sam2"]
+# SAM 2.1 model downloads over HTTPS.
+sam2-download = ["filmcraft-segment/download"]
 
 [dependencies]
 # `control`: the agent settings saved in the preferences (`integrations`); no UI and no network, every target.
@@ -39,6 +44,7 @@ filmcraft-format = { workspace = true }
 filmcraft-interchange = { workspace = true }
 filmcraft-captions = { workspace = true }
 craft-asr = { workspace = true }
+filmcraft-segment = { workspace = true }
 filmcraft-tts = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

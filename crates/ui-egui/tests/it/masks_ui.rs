@@ -534,3 +534,131 @@ fn command_click_splits_the_ellipse_without_flattening_it() {
     d.exec("edit.undo", json!({}));
     assert_eq!(d.masks()[mask]["path"], original);
 }
+
+#[test]
+fn separate_object_controls_create_independent_tracks() {
+    let mut session = demo_session();
+    let seq = session.state.active_sequence.unwrap();
+    let clip = session.active_sequence().unwrap().video_tracks[0].items[0].id;
+    session.execute("masks.addObject", json!({"clip": clip.0, "effect": "opacity"})).unwrap();
+    let sel = session.state.selected_mask.unwrap();
+    session
+        .edit("Seed object", |p, _| {
+            let mask = &mut p.sequence_mut(seq).unwrap().video_tracks[0].items[0].effects[sel.effect].masks[0];
+            let frame = filmcraft_project::RasterMaskFrame::encode(2, 2, &[255, 0, 255, 0], 1., 1.);
+            mask.object.as_mut().unwrap().frames.insert(0, frame);
+            Ok(())
+        })
+        .unwrap();
+    let mut d = Driver::open(session, builder().with_step_dt(1.0 / 60.0));
+    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.exec("timeline.select", json!({"clips": [clip.0]}));
+    d.frames(4);
+    d.ok("ui.click", json!({"id": "effectControls.effect.motion.twirl"}));
+    d.frames(2);
+    for (action, mode) in [("include", "Add"), ("exclude", "Subtract")] {
+        let id = format!("effectControls.opacity.mask0.{action}");
+        reveal_in_effect_controls(&mut d, &id, Driver::rect);
+        d.ok("ui.click", json!({"id": id}));
+        d.frames(3);
+        let masks = d.masks();
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[1]["mode"], mode);
+        assert_eq!(masks[1]["selected"], true);
+        reveal_in_effect_controls(&mut d, "effectControls.opacity.mask1.track.fwd", Driver::rect);
+        d.exec("edit.undo", json!({}));
+        d.frames(2);
+        assert_eq!(d.masks().len(), 1);
+    }
+}
+
+#[test]
+fn object_correction_on_monitor_creates_one_undoable_key() {
+    let mut session = demo_session();
+    let seq = session.state.active_sequence.unwrap();
+    let first = &session.active_sequence().unwrap().video_tracks[0].items[0];
+    let (clip, start, mt) = (first.id, first.start, first.effect_time_at(first.start));
+    session.execute("masks.addObject", json!({"clip": clip.0, "effect": "opacity"})).unwrap();
+    let sel = session.state.selected_mask.unwrap();
+    session
+        .edit("Seed object", |p, _| {
+            let mask = &mut p.sequence_mut(seq).unwrap().video_tracks[0].items[0].effects[sel.effect].masks[0];
+            let pixels = vec![255; 64 * 36];
+            let frame = filmcraft_project::RasterMaskFrame::encode(64, 36, &pixels, 1., 1.);
+            mask.object.as_mut().unwrap().frames.insert(mt.0, frame);
+            Ok(())
+        })
+        .unwrap();
+    let mut d = Driver::open(session, builder().with_step_dt(1. / 60.));
+    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.exec("timeline.select", json!({"clips": [clip.0]}));
+    d.exec("playhead.set", json!({"time": start.0}));
+    d.frames(4);
+    d.ok("ui.click", json!({"id": "effectControls.effect.motion.twirl"}));
+    d.frames(2);
+    let erase = "effectControls.opacity.mask0.repair.erase";
+    reveal_in_effect_controls(&mut d, erase, Driver::rect);
+    d.ok("ui.click", json!({"id": erase}));
+    d.frames(3);
+    let r = d.rect("program.correction");
+    for (u, v) in [(0.3, 0.3), (0.7, 0.3), (0.5, 0.7)] {
+        d.ok("ui.click", json!({"x": r[0] + r[2] * u, "y": r[1] + r[3] * v}));
+        d.frames(2);
+    }
+    let save = "effectControls.opacity.mask0.repair.save";
+    reveal_in_effect_controls(&mut d, save, Driver::rect);
+    d.ok("ui.click", json!({"id": save}));
+    d.frames(3);
+    let query = json!({"clip": clip.0, "effect": "opacity", "mask": 0, "tick": mt.0});
+    assert_eq!(d.exec("masks.objectOutline", query.clone())["keys"], json!([mt.0]));
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.exec("masks.objectOutline", query)["history"], json!([]));
+}
+
+#[test]
+fn object_range_preview_survives_scrubbing_and_applies_once() {
+    let mut session = demo_session();
+    let seq = session.state.active_sequence.unwrap();
+    let first = &session.active_sequence().unwrap().video_tracks[0].items[0];
+    let fd = session.sequence_rate().frame_duration();
+    let (clip, start, mt) = (first.id, first.start, first.effect_time_at(first.start));
+    session.execute("masks.addObject", json!({"clip": clip.0, "effect": "opacity"})).unwrap();
+    let sel = session.state.selected_mask.unwrap();
+    session
+        .edit("Seed object", |p, _| {
+            let mask = &mut p.sequence_mut(seq).unwrap().video_tracks[0].items[0].effects[sel.effect].masks[0];
+            let obj = mask.object.as_mut().unwrap();
+            for i in 0..5 {
+                let mut pixels = vec![255; 64 * 36];
+                if i == 2 {
+                    pixels[64 * 15 + 32] = 0;
+                }
+                obj.frames.insert(mt.0 + i * fd.0, filmcraft_project::RasterMaskFrame::encode(64, 36, &pixels, 1., 1.));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut d = Driver::open(session, builder().with_step_dt(1. / 60.));
+    d.ok("ui.set", json!({"workspace": "Effects"}));
+    d.exec("timeline.select", json!({"clips": [clip.0]}));
+    d.exec("playhead.set", json!({"time": start.0}));
+    d.frames(4);
+    d.ok("ui.click", json!({"id": "effectControls.effect.motion.twirl"}));
+    d.frames(2);
+    let query = json!({"clip": clip.0, "effect": "opacity", "mask": 0, "tick": mt.0});
+    d.exec("masks.select", query.clone());
+    let p = json!({"clip": clip.0, "effect": "opacity", "mask": 0, "fromTick": mt.0, "toTick": mt.0 + 4 * fd.0, "motion": false});
+    for action in ["discard", "apply"] {
+        d.exec("masks.previewRange", p.clone());
+        d.exec("playhead.set", json!({"time": start.0 + 2 * fd.0}));
+        d.frames(3);
+        let id = format!("effectControls.opacity.mask0.repair.{action}");
+        reveal_in_effect_controls(&mut d, &id, Driver::rect);
+        d.ok("ui.click", json!({"id": id}));
+        d.frames(3);
+        let history = d.exec("masks.objectOutline", query.clone())["history"].clone();
+        assert_eq!(history.as_array().unwrap().len(), usize::from(action == "apply"));
+    }
+    d.exec("edit.undo", json!({}));
+    assert_eq!(d.exec("masks.objectOutline", query)["history"], json!([]));
+}

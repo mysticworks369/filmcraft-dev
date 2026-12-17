@@ -29,6 +29,8 @@ pub(crate) enum RowContent {
     MaskGroup { effect: usize, mask: usize },
     /// A mask's inverted control.
     MaskInverted { effect: usize, mask: usize },
+    /// A SAM 2.1 Object Mask control row.
+    ObjectMask { effect: usize, mask: usize, kind: crate::panels::object_mask::ObjectRowKind },
     /// A parameter's value row.
     Param { effect: usize, mask: Option<usize>, param: &'static str },
     /// A parameter's detail row with its list and lane.

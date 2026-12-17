@@ -13,6 +13,8 @@
 //! *Expansion* (pixels, grows/shrinks the shape by signed distance), *Inverted*, and a combine
 //! [`MaskMode`] with the masks above it. Coverage is computed by `filmcraft_render::mask`.
 
+use std::collections::BTreeMap;
+
 use filmcraft_geom::{Affine, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -373,6 +375,353 @@ impl TrackMethod {
     }
 }
 
+/// Which SAM 2.1 Hiera checkpoint variant generated (or tracks) an object mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectMaskModel {
+    Tiny,
+    Small,
+    #[default]
+    BasePlus,
+    Large,
+}
+
+impl ObjectMaskModel {
+    pub const ALL: [Self; 4] = [Self::Tiny, Self::Small, Self::BasePlus, Self::Large];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tiny => "sam2.1-hiera-tiny",
+            Self::Small => "sam2.1-hiera-small",
+            Self::BasePlus => "sam2.1-hiera-base-plus",
+            Self::Large => "sam2.1-hiera-large",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Tiny => "Tiny",
+            Self::Small => "Small",
+            Self::BasePlus => "Base+",
+            Self::Large => "Large",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "sam2.1-hiera-tiny" => Some(Self::Tiny),
+            "small" | "sam2.1-hiera-small" => Some(Self::Small),
+            "base_plus" | "base-plus" | "base+" | "baseplus" | "sam2.1-hiera-base-plus" => Some(Self::BasePlus),
+            "large" | "sam2.1-hiera-large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+}
+
+/// One user prompt on an Object Mask frame, in normalized `[0, 1]` clip coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ObjectPrompt {
+    Point { x: f32, y: f32, positive: bool },
+    Box { x0: f32, y0: f32, x1: f32, y1: f32 },
+    Lasso { points: Vec<[f32; 2]>, positive: bool },
+}
+
+/// One computed raster alpha matte frame (tightly cropped + PackBits RLE + base64).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RasterMaskFrame {
+    pub width: u16,
+    pub height: u16,
+    pub x0: u16,
+    pub y0: u16,
+    pub bw: u16,
+    pub bh: u16,
+    /// PackBits RLE bytes encoded as base64 for compact, clean project files.
+    pub rle: String,
+    #[serde(default)]
+    pub iou: f32,
+    #[serde(default)]
+    pub object_score: f32,
+}
+
+impl RasterMaskFrame {
+    /// Tightly crop non-zero alpha pixels and PackBits-RLE encode into a compact frame record.
+    pub fn encode(width: u32, height: u32, alpha: &[u8], iou: f32, object_score: f32) -> Self {
+        let w = width.min(u16::MAX as u32) as usize;
+        let h = height.min(u16::MAX as u32) as usize;
+        if w == 0 || h == 0 || alpha.len() < w * h {
+            return Self { width: w as u16, height: h as u16, x0: 0, y0: 0, bw: 0, bh: 0, rle: String::new(), iou, object_score };
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+        for y in 0..h {
+            let row = &alpha[y * w..(y + 1) * w];
+            for (x, &v) in row.iter().enumerate() {
+                if v > 0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return Self { width: w as u16, height: h as u16, x0: 0, y0: 0, bw: 0, bh: 0, rle: String::new(), iou, object_score };
+        }
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let mut crop = Vec::with_capacity(bw * bh);
+        for y in min_y..=max_y {
+            crop.extend_from_slice(&alpha[y * w + min_x..y * w + min_x + bw]);
+        }
+        let packed = pack_rle(&crop);
+        Self {
+            width: w as u16,
+            height: h as u16,
+            x0: min_x as u16,
+            y0: min_y as u16,
+            bw: bw as u16,
+            bh: bh as u16,
+            rle: b64_encode(&packed),
+            iou,
+            object_score,
+        }
+    }
+
+    /// Reconstruct the full `width × height` `u8` alpha matte.
+    pub fn decode(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut full = vec![0u8; w * h];
+        let (bw, bh) = (self.bw as usize, self.bh as usize);
+        if bw == 0 || bh == 0 || w == 0 || h == 0 {
+            return full;
+        }
+        let Some(packed) = b64_decode(&self.rle) else { return full };
+        let crop = unpack_rle(&packed, bw * bh);
+        let (x0, y0) = (self.x0 as usize, self.y0 as usize);
+        for row in 0..bh {
+            let dy = y0 + row;
+            if dy >= h {
+                break;
+            }
+            let copy_w = bw.min(w.saturating_sub(x0));
+            let src_start = row * bw;
+            if src_start + copy_w <= crop.len() {
+                full[dy * w + x0..dy * w + x0 + copy_w].copy_from_slice(&crop[src_start..src_start + copy_w]);
+            }
+        }
+        full
+    }
+
+    /// Extract normalized `[0, 1]` boundary segments around `alpha >= 128` for crisp monitor outlines.
+    pub fn contour_segments(&self) -> Vec<([f32; 2], [f32; 2])> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.bw == 0 || self.bh == 0 {
+            return Vec::new();
+        }
+        let matte = self.decode();
+        let inv_w = 1.0 / w as f32;
+        let inv_h = 1.0 / h as f32;
+        let at = |x: isize, y: isize| -> bool {
+            if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+                return false;
+            }
+            matte[y as usize * w + x as usize] >= 128
+        };
+        let mut segs = Vec::new();
+        let y_start = self.y0 as usize;
+        let y_end = (y_start + self.bh as usize).min(h);
+        let x_start = self.x0 as usize;
+        let x_end = (x_start + self.bw as usize).min(w);
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                if !at(x as isize, y as isize) {
+                    continue;
+                }
+                let (fx0, fx1) = (x as f32 * inv_w, (x + 1) as f32 * inv_w);
+                let (fy0, fy1) = (y as f32 * inv_h, (y + 1) as f32 * inv_h);
+                if !at(x as isize, y as isize - 1) {
+                    segs.push(([fx0, fy0], [fx1, fy0]));
+                }
+                if !at(x as isize, y as isize + 1) {
+                    segs.push(([fx0, fy1], [fx1, fy1]));
+                }
+                if !at(x as isize - 1, y as isize) {
+                    segs.push(([fx0, fy0], [fx0, fy1]));
+                }
+                if !at(x as isize + 1, y as isize) {
+                    segs.push(([fx1, fy0], [fx1, fy1]));
+                }
+            }
+        }
+        segs
+    }
+}
+
+/// One accepted edit. Keys are source ticks. Store only changed frames for a range.
+/// Undo restores this log together with the pixels. No source images are copied.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaskCorrection {
+    pub at_ms: i64,
+    pub model: ObjectMaskModel,
+    pub edge_refine: bool,
+    pub from: i64,
+    pub to: i64,
+    pub operation: String,
+    pub path: Option<MaskPath>,
+    pub reference: Option<MaskPath>,
+    pub options: serde_json::Value,
+    pub before: BTreeMap<i64, RasterMaskFrame>,
+    pub after: BTreeMap<i64, RasterMaskFrame>,
+}
+
+/// SAM 2.1 Object Mask data stored on a [`Mask`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObjectMaskData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corrections: Vec<MaskCorrection>,
+    /// Index of the first correction at each pinned sample, before any manual work.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pins: BTreeMap<i64, usize>,
+    #[serde(default)]
+    pub model: ObjectMaskModel,
+    #[serde(default = "yes")]
+    pub edge_refine: bool,
+    /// Independent selections only apply within half a source frame of an actual sample.
+    /// Legacy primary masks still hold their nearest sample outside the tracked range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ticks: Option<i64>,
+    /// User prompts keyed by clip media time (`Tick.0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prompts: BTreeMap<i64, Vec<ObjectPrompt>>,
+    /// Computed raster alpha mattes keyed by clip media time (`Tick.0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frames: BTreeMap<i64, RasterMaskFrame>,
+}
+
+impl ObjectMaskData {
+    pub fn new(model: ObjectMaskModel) -> Self {
+        Self { model, corrections: Vec::new(), pins: BTreeMap::new(), edge_refine: true, sample_ticks: None, prompts: BTreeMap::new(), frames: BTreeMap::new() }
+    }
+
+    /// Look up the raster matte at clip media time `t`, falling back to the nearest computed frame.
+    pub fn frame_at(&self, t: filmcraft_time::Tick) -> Option<&RasterMaskFrame> {
+        if let Some(exact) = self.frames.get(&t.0) {
+            return Some(exact);
+        }
+        let prev = self.frames.range(..=t.0).next_back();
+        let next = self.frames.range(t.0..).next();
+        let (&tick, frame) = prev.into_iter().chain(next).min_by_key(|(time, _)| time.abs_diff(t.0))?;
+        if self.sample_ticks.is_some_and(|step| tick.abs_diff(t.0) > (step.max(1) / 2) as u64) {
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// Prompts anchored at clip media time `t` (empty slice if none on this exact frame).
+    pub fn prompts_at(&self, t: filmcraft_time::Tick) -> &[ObjectPrompt] {
+        self.prompts.get(&t.0).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+fn pack_rle(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() / 2);
+    let mut i = 0;
+    while i < src.len() {
+        let mut run = 1;
+        while i + run < src.len() && run < 129 && src[i + run] == src[i] {
+            run += 1;
+        }
+        if run >= 2 {
+            out.push((128 + run - 2) as u8);
+            out.push(src[i]);
+            i += run;
+        } else {
+            let start = i;
+            i += 1;
+            while i < src.len() && (i - start) < 128 {
+                if i + 1 < src.len() && src[i] == src[i + 1] {
+                    break;
+                }
+                i += 1;
+            }
+            let lit = i - start;
+            out.push((lit - 1) as u8);
+            out.extend_from_slice(&src[start..i]);
+        }
+    }
+    out
+}
+
+fn unpack_rle(packed: &[u8], expected: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(expected);
+    let mut i = 0;
+    while i < packed.len() && out.len() < expected {
+        let hdr = packed[i];
+        i += 1;
+        if hdr < 128 {
+            let len = (hdr as usize + 1).min(packed.len().saturating_sub(i)).min(expected - out.len());
+            out.extend_from_slice(&packed[i..i + len]);
+            i += len;
+        } else if i < packed.len() {
+            let count = (hdr as usize - 128 + 2).min(expected - out.len());
+            out.extend(std::iter::repeat_n(packed[i], count));
+            i += 1;
+        }
+    }
+    out.resize(expected, 0);
+    out
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let raw = s.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    for chunk in raw.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((((b & 0xf) << 4) | (c >> 2)) as u8);
+            if chunk.len() > 3 && chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((((c & 0x3) << 6) | d) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// A mask on an effect instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mask {
@@ -396,6 +745,9 @@ pub struct Mask {
     /// dropping it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<serde_json::Value>,
+    /// Present for AI Object Masks (SAM 2.1); `None` for classic vector masks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectMaskData>,
 }
 
 /// Mask parameter ids (keyframe commands address them with `"mask": n`).
@@ -413,7 +765,27 @@ impl Mask {
             mode: MaskMode::Add,
             track_method: TrackMethod::default(),
             color: None,
+            object: None,
         }
+    }
+
+    pub fn new_object(name: impl Into<String>, model: ObjectMaskModel) -> Self {
+        Self {
+            name: name.into(),
+            path: Param::new(ParamValue::Path(MaskPath::default())),
+            feather: Param::new(ParamValue::Float(0.0)),
+            opacity: Param::new(ParamValue::Float(100.0)),
+            expansion: Param::new(ParamValue::Float(0.0)),
+            inverted: false,
+            mode: MaskMode::Add,
+            track_method: TrackMethod::default(),
+            color: None,
+            object: Some(ObjectMaskData::new(model)),
+        }
+    }
+
+    pub fn is_object(&self) -> bool {
+        self.object.is_some()
     }
     pub fn param(&self, id: &str) -> Option<&Param> {
         match id {
@@ -440,7 +812,7 @@ impl Mask {
         }
     }
     pub fn is_animated(&self) -> bool {
-        MASK_PARAMS.iter().any(|p| self.param(p).is_some_and(Param::is_animated))
+        MASK_PARAMS.iter().any(|p| self.param(p).is_some_and(Param::is_animated)) || self.object.as_ref().is_some_and(|o| o.frames.len() > 1)
     }
     /// Keyframe times of every mask parameter (for the keyframe lane / presets).
     pub fn params_mut(&mut self) -> [&mut Param; 4] {
@@ -593,5 +965,37 @@ mod tests {
         let q = line.with_rounded_corners(2.0, &[1]);
         assert_eq!(q.len(), 5);
         assert_eq!(q.vertices[1].p, q.vertices[2].p);
+    }
+
+    #[test]
+    fn object_mask_rle_and_serde_round_trip() {
+        let mut matte = vec![0u8; 32 * 24];
+        for y in 6..18 {
+            for x in 10..22 {
+                matte[y * 32 + x] = if x == 10 { 128 } else { 255 };
+            }
+        }
+        let frame = RasterMaskFrame::encode(32, 24, &matte, 0.94, 3.2);
+        assert_eq!((frame.x0, frame.y0, frame.bw, frame.bh), (10, 6, 12, 12));
+        assert_eq!(frame.decode(), matte);
+        assert!(!frame.contour_segments().is_empty());
+
+        let mut m = Mask::new_object("Object Mask (1)", ObjectMaskModel::Large);
+        let obj = m.object.as_mut().unwrap();
+        obj.prompts.insert(
+            0,
+            vec![
+                ObjectPrompt::Point { x: 0.5, y: 0.5, positive: true },
+                ObjectPrompt::Lasso { points: vec![[0.2, 0.2], [0.8, 0.2], [0.5, 0.8]], positive: true },
+            ],
+        );
+        obj.frames.insert(0, frame.clone());
+        obj.frames.insert(1000, frame);
+        assert!(m.is_object());
+        assert!(m.is_animated());
+
+        let json = serde_json::to_string(&m).unwrap();
+        let back: Mask = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
     }
 }

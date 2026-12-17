@@ -1107,6 +1107,19 @@ impl GopCache {
         }
         let limit = (i.max(st.next) + 64).min(n);
         let late = late_before.unwrap_or(i64::MIN).min(want_pts);
+        let fast_seek = std::env::var("FILMCRAFT_VT_FAST_SEEK").as_deref() == Ok("1");
+        let emit_from_pts = if fast_seek {
+            let keep = 8usize;
+            if i > st.next.saturating_add(keep) {
+                let mut pts_before: Vec<i64> = (st.next..=i).map(|idx| s.pts(idx)).filter(|&p| p <= want_pts).collect();
+                pts_before.sort_unstable();
+                pts_before.get(pts_before.len().saturating_sub(keep + 1)).copied().unwrap_or(i64::MIN)
+            } else {
+                i64::MIN
+            }
+        } else {
+            i64::MIN
+        };
         let Some(decoder) = st.decoder.as_mut() else {
             return Err(CodecError::Decode("no video decoder".into()));
         };
@@ -1139,7 +1152,8 @@ impl GopCache {
             let Some(decoder) = st.decoder.as_mut() else {
                 return Err(CodecError::Decode("no video decoder".into()));
             };
-            let out = timed(|| decoder.decode(&data, s.pts(k)))?;
+            let k_pts = s.pts(k);
+            let out = if k != i && k_pts < emit_from_pts { timed(|| decoder.decode_discard(&data, k_pts))? } else { timed(|| decoder.decode(&data, k_pts))? };
             st.next += 1;
             DECODED.fetch_add(1, Ordering::Relaxed);
             keep(&mut mine, self.store_output(st, out, want_pts));

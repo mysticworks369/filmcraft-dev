@@ -18,6 +18,13 @@ pub struct DecodedFrame {
 /// presentation order (a decoder with reordering may return zero or several per call).
 pub trait VideoDecoder: Send {
     fn decode(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>>;
+    /// Decode `sample` to maintain inter-frame reference state when its output picture is not
+    /// needed (e.g. early samples during a long GOP seek). Decoders that can suppress picture
+    /// readback (such as VideoToolbox `kVTDecodeFrame_DoNotOutputFrame`) avoid copying discarded
+    /// frames; others fall back to [`Self::decode`].
+    fn decode_discard(&mut self, sample: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
+        self.decode(sample, pts)
+    }
     /// Drain pictures held for reordering (end of stream / before a seek).
     fn flush(&mut self) -> Vec<DecodedFrame>;
     /// Forget all state (called after seeking to a sync sample).

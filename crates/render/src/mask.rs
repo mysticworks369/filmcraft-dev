@@ -161,10 +161,210 @@ pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
 
 /// Coverage of an effect's masks on a working image (`px_scale` working px per clip px).
 pub fn effect_coverage(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usize) -> Option<Vec<f32>> {
+    effect_coverage_guided(masks, t, px_scale, w, h, None)
+}
+
+/// Coverage of an effect's masks on a working image, using `guide` (the working premultiplied
+/// linear image) for edge-aware guided filtering of any SAM 2.1 Object Masks.
+pub fn effect_coverage_guided(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usize, guide: Option<&Image>) -> Option<Vec<f32>> {
     if masks.is_empty() {
         return None;
     }
-    coverage(&prepare(masks, t, px_scale), w, h)
+    let has_object = masks.iter().any(|m| m.mode != MaskMode::None && m.object.is_some());
+    if !has_object {
+        return coverage(&prepare(masks, t, px_scale), w, h);
+    }
+    let active: Vec<&Mask> = masks
+        .iter()
+        .filter(|m| m.mode != MaskMode::None)
+        // An Object Mask that hasn't been prompted yet passes through so the user can see the
+        // picture on the Program monitor while clicking/lassoing the subject.
+        .filter(|m| m.object.as_ref().is_none_or(|o| o.frame_at(t).is_some()))
+        .collect();
+    let first = active.first()?;
+    let mut acc = vec![first.mode.start(); w * h];
+    if w == 0 || h == 0 {
+        return Some(acc);
+    }
+    let guide_luma = guide.map(|g| working_luma(g, w, h));
+    for m in active {
+        if let Some(obj) = &m.object {
+            let matte = raster_mask_coverage(obj, m, t, px_scale, (w, h), guide_luma.as_deref());
+            for (a, v) in acc.iter_mut().zip(matte) {
+                *a = m.mode.combine(*a, v).clamp(0.0, 1.0);
+            }
+        } else {
+            let flat = prepare(std::slice::from_ref(m), t, px_scale);
+            let Some(fm) = flat.first() else { continue };
+            acc.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                let mut tmp = vec![0.0f32; w];
+                mask_row(fm, y, &mut tmp);
+                for (a, v) in row.iter_mut().zip(&tmp) {
+                    *a = fm.mode.combine(*a, *v).clamp(0.0, 1.0);
+                }
+            });
+        }
+    }
+    Some(acc)
+}
+
+fn working_luma(img: &Image, w: usize, h: usize) -> Vec<f32> {
+    let n = w * h;
+    let mut out = Vec::with_capacity(n);
+    for px in img.px.as_chunks::<4>().0.iter().take(n) {
+        let a = px[3].max(1e-5);
+        let r = (px[0] / a).clamp(0.0, 1.0);
+        let g = (px[1] / a).clamp(0.0, 1.0);
+        let b = (px[2] / a).clamp(0.0, 1.0);
+        let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0).sqrt();
+        out.push(y);
+    }
+    out.resize(n, 0.0);
+    out
+}
+
+fn raster_mask_coverage(
+    obj: &filmcraft_project::ObjectMaskData,
+    m: &Mask,
+    t: Tick,
+    px_scale: f32,
+    size: (usize, usize),
+    guide_luma: Option<&[f32]>,
+) -> Vec<f32> {
+    let (w, h) = size;
+    let Some(frame) = obj.frame_at(t) else {
+        return vec![0.0; w * h];
+    };
+    let raw = frame.decode();
+    let src_f: Vec<f32> = raw.into_iter().map(|b| b as f32 * (1.0 / 255.0)).collect();
+    let mut cov = filmcraft_segment::guided::resize_bilinear(&src_f, frame.width as usize, frame.height as usize, w, h);
+
+    if obj.edge_refine
+        && let Some(luma) = guide_luma
+    {
+        let radius = ((w.max(h) as f32 / 240.0).round() as usize).clamp(2, 6);
+        cov = filmcraft_segment::guided::guided_filter_luma(luma, &cov, w, h, radius, 1e-3);
+    }
+
+    let expansion = (m.expansion.f64_at(t) * px_scale as f64).round() as isize;
+    if expansion != 0 {
+        let r = expansion.unsigned_abs().min(64);
+        cov = morph_box(&cov, w, h, r, expansion > 0);
+    }
+
+    let feather = (m.feather.f64_at(t).max(0.0) * px_scale as f64) as f32;
+    if feather > 0.5 {
+        let r = ((feather * 0.5).round() as usize).clamp(1, 64);
+        cov = blur_box(&cov, w, h, r);
+        cov = blur_box(&cov, w, h, r);
+    }
+
+    let opacity = (m.opacity.f64_at(t) / 100.0).clamp(0.0, 1.0) as f32;
+    for v in &mut cov {
+        let c = if m.inverted { 1.0 - *v } else { *v };
+        *v = (c * opacity).clamp(0.0, 1.0);
+    }
+    cov
+}
+
+/// Fast separable morphological dilation (`dilate = true`) or erosion (`dilate = false`).
+fn morph_box(src: &[f32], w: usize, h: usize, r: usize, dilate: bool) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; w * h];
+    let mut dst = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let mut acc = row[x0];
+            for &v in &row[x0 + 1..=x1] {
+                acc = if dilate { acc.max(v) } else { acc.min(v) };
+            }
+            out[x] = acc;
+        }
+    }
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        for x in 0..w {
+            let mut acc = tmp[y0 * w + x];
+            for yy in y0 + 1..=y1 {
+                let v = tmp[yy * w + x];
+                acc = if dilate { acc.max(v) } else { acc.min(v) };
+            }
+            dst[y * w + x] = acc;
+        }
+    }
+    dst
+}
+
+/// Fast O(N) separable box blur for feathering raster mattes.
+fn blur_box(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; w * h];
+    let mut dst = vec![0.0f32; w * h];
+    let r_i = r as isize;
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let out = &mut tmp[y * w..(y + 1) * w];
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for x in 0..=r.min(w - 1) {
+            sum += row[x];
+            cnt += 1;
+        }
+        out[0] = sum / cnt as f32;
+        for x in 1..w {
+            let add = x as isize + r_i;
+            if add < w as isize {
+                sum += row[add as usize];
+                cnt += 1;
+            }
+            let rem = x as isize - r_i - 1;
+            if rem >= 0 {
+                sum -= row[rem as usize];
+                cnt -= 1;
+            }
+            out[x] = sum / cnt as f32;
+        }
+    }
+    let mut col = vec![0.0f32; w];
+    let mut cnt = 0usize;
+    for y in 0..=r.min(h - 1) {
+        let row = &tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            col[x] += row[x];
+        }
+        cnt += 1;
+    }
+    let inv = 1.0 / cnt as f32;
+    for x in 0..w {
+        dst[x] = col[x] * inv;
+    }
+    for y in 1..h {
+        let add = y as isize + r_i;
+        if add < h as isize {
+            let row = &tmp[add as usize * w..(add as usize + 1) * w];
+            for x in 0..w {
+                col[x] += row[x];
+            }
+            cnt += 1;
+        }
+        let rem = y as isize - r_i - 1;
+        if rem >= 0 {
+            let row = &tmp[rem as usize * w..(rem as usize + 1) * w];
+            for x in 0..w {
+                col[x] -= row[x];
+            }
+            cnt -= 1;
+        }
+        let inv = 1.0 / cnt as f32;
+        let out = &mut dst[y * w..(y + 1) * w];
+        for x in 0..w {
+            out[x] = col[x] * inv;
+        }
+    }
+    dst
 }
 
 /// `img = lerp(original, img, cov)` on premultiplied pixels.
@@ -191,7 +391,7 @@ pub fn apply_effect(img: &mut Image, e: &EffectInstance, cx: &crate::effects::Fx
         crate::effects::apply(img, e, cx);
         return;
     }
-    let Some(cov) = effect_coverage(&e.masks, cx.t, cx.mask_scale, img.w, img.h) else {
+    let Some(cov) = effect_coverage_guided(&e.masks, cx.t, cx.mask_scale, img.w, img.h, Some(img)) else {
         crate::effects::apply(img, e, cx);
         return;
     };
@@ -203,7 +403,7 @@ pub fn apply_effect(img: &mut Image, e: &EffectInstance, cx: &crate::effects::Fx
 /// Apply the masks of an item's Opacity effect to its layer (before Motion), if any.
 pub fn apply_opacity_masks(img: &mut Image, item: &filmcraft_project::TrackItem, t: Tick, px_scale: f32) {
     let Some(op) = item.effect("opacity").filter(|e| e.enabled && !e.masks.is_empty()) else { return };
-    if let Some(cov) = effect_coverage(&op.masks, t, px_scale, img.w, img.h) {
+    if let Some(cov) = effect_coverage_guided(&op.masks, t, px_scale, img.w, img.h, Some(img)) {
         scale_by(img, &cov);
     }
 }
@@ -344,5 +544,59 @@ mod tests {
         apply_effect(&mut img, &e, &cx);
         // the 4-wide mask covers all 8 working pixels at 2 working px per clip px
         assert!(img.px.chunks(4).all(|p| p[0] < 0.5), "mask did not cover the whole image");
+    }
+
+    #[test]
+    fn separate_object_changes_only_its_own_samples_in_either_mode() {
+        let mut person = Mask::new_object("person", filmcraft_project::ObjectMaskModel::BasePlus);
+        let mut prop = Mask::new_object("prop", filmcraft_project::ObjectMaskModel::BasePlus);
+        let sample = |pixels: &[u8]| filmcraft_project::RasterMaskFrame::encode(3, 1, pixels, 1., 1.);
+        person.object.as_mut().unwrap().frames.insert(0, sample(&[255, 255, 0]));
+        let track = prop.object.as_mut().unwrap();
+        track.sample_ticks = Some(10);
+        track.frames.insert(20, sample(&[0, 255, 255]));
+        track.frames.insert(50, sample(&[0, 255, 255]));
+        let mut masks = [person, prop];
+        let coverage = |m: &[Mask], t| effect_coverage(m, Tick(t), 1., 3, 1).unwrap();
+        assert_eq!(coverage(&masks, 20), [1., 1., 1.]);
+        masks[1].mode = MaskMode::Subtract;
+        assert_eq!(coverage(&masks, 51), [1., 0., 0.]);
+        for t in [0, 30, 70] {
+            assert_eq!(coverage(&masks, t), [1., 1., 0.]);
+        }
+    }
+
+    #[test]
+    fn object_mask_empty_passes_through_and_populated_masks_expand_invert_and_combine() {
+        let mut obj = Mask::new_object("Object Mask (1)", filmcraft_project::ObjectMaskModel::BasePlus);
+        // Empty object mask passes through (returns None so monitor stays visible before first click).
+        assert!(effect_coverage_guided(std::slice::from_ref(&obj), Tick(0), 1.0, 16, 16, None).is_none());
+
+        // Populate a centered 6×6 white square on a 16×16 matte.
+        let mut matte = vec![0u8; 16 * 16];
+        for y in 5..11 {
+            for x in 5..11 {
+                matte[y * 16 + x] = 255;
+            }
+        }
+        let frame = filmcraft_project::RasterMaskFrame::encode(16, 16, &matte, 0.95, 2.0);
+        obj.object.as_mut().unwrap().frames.insert(0, frame);
+
+        let cov = effect_coverage_guided(std::slice::from_ref(&obj), Tick(0), 1.0, 16, 16, None).unwrap();
+        assert_eq!(cov[8 * 16 + 8], 1.0);
+        assert_eq!(cov[2 * 16 + 2], 0.0);
+
+        // Expansion grows the matte outward.
+        obj.expansion.value = filmcraft_project::ParamValue::Float(2.0);
+        let cov_exp = effect_coverage_guided(std::slice::from_ref(&obj), Tick(0), 1.0, 16, 16, None).unwrap();
+        assert_eq!(cov_exp[8 * 16 + 3], 1.0, "expanded outward by 2px");
+        assert_eq!(cov_exp[8 * 16 + 1], 0.0);
+
+        // Inverted flips inside/outside.
+        obj.expansion.value = filmcraft_project::ParamValue::Float(0.0);
+        obj.inverted = true;
+        let cov_inv = effect_coverage_guided(std::slice::from_ref(&obj), Tick(0), 1.0, 16, 16, None).unwrap();
+        assert_eq!(cov_inv[8 * 16 + 8], 0.0);
+        assert_eq!(cov_inv[2 * 16 + 2], 1.0);
     }
 }

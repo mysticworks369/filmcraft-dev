@@ -1,0 +1,7 @@
+# Object mask tracking
+
+Build the desktop editor or headless CLI with the `sam2-color-check` feature to enable motion-compensated tracking for Base+ with Refine Edges selected. This optional build needs OpenCV 4 with the core, imgproc and video modules and libclang for the Rust binding generator. OpenCV can be discovered with pkg-config, CMake or the opencv crate’s `OPENCV_INCLUDE_PATHS`, `OPENCV_LINK_PATHS` and `OPENCV_LINK_LIBS` settings. A static OpenCV build can be packaged inside the executable. Apple Silicon uses Candle’s Metal backend when available.
+
+In Effect Controls, add an Object Mask under Opacity, select Base+, enable Refine Edges, and mark the subject on a clear frame. Track forward or backward from the playhead. The same workflow is available through `masks.addObject`, `masks.objectPrompt` and `masks.objectTrack`. In the headless CLI, use `wait: true` for both prompt and track operations before saving.
+
+Tracking uses an upright proxy with a longest side of 512 pixels. SAM predicts at user corrections, at the end of each pass, after 60 frames, or after at least 12 frames and 14 pixels of accumulated motion in the upper half of the mask. Between predictions, bidirectional DIS optical flow carries both silhouettes to the current frame. Local colour agreement weights their signed distances. Each completed interval stores unfeathered silhouettes. Mask Feather starts at zero and can be adjusted during playback or export without tracking again.

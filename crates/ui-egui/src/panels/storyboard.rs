@@ -147,12 +147,20 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
+fn mark_clickable(ui: &egui::Ui, resp: &egui::Response, id: &str, label: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    ui.ctx().accesskit_node_builder(resp.id, |b| {
+        b.set_author_id(id.to_owned());
+        b.set_label(label.to_owned());
+    });
+}
+
 fn draw_toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, beats: &[StoryboardBeat], unseen: usize, t: &SbColors, _actions: &mut Actions) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
         let add_btn = ui.button(tl!("+ Beat"));
-        crate::automation::access_region(ui, "storyboard.addBeat", add_btn.rect, "Add Beat");
+        mark_clickable(ui, &add_btn, "storyboard.addBeat", "Add Beat");
         if add_btn.clicked() {
             app.ui.storyboard.adding_beat = Some(String::new());
             app.ui.storyboard.renaming_beat = None;
@@ -161,7 +169,7 @@ fn draw_toolbar(app: &mut FilmcraftApp, ui: &mut egui::Ui, beats: &[StoryboardBe
         let picks = app.ui.storyboard.picks_only;
         let pick_label = if picks { tl!("★ Picks only") } else { tl!("☆ Picks only") };
         let pick_btn = ui.selectable_label(picks, pick_label).on_hover_text(tl!("Show only the starred pick for each beat"));
-        crate::automation::access_region(ui, "storyboard.filterPicks", pick_btn.rect, "Filter starred picks");
+        mark_clickable(ui, &pick_btn, "storyboard.filterPicks", "Filter starred picks");
         if pick_btn.clicked() {
             app.ui.storyboard.picks_only = !picks;
         }
@@ -240,7 +248,7 @@ fn media_filter_button(ui: &mut egui::Ui, is_camera: bool, active: bool, auto_id
         p.add(egui::Shape::convex_polygon(vec![pos2(c.x - d * 0.7, c.y - d), pos2(c.x + d, c.y), pos2(c.x - d * 0.7, c.y + d)], icon_col, Stroke::NONE));
     }
     let label = format!("{auto_label} ({})", if active { "on" } else { "off" });
-    crate::automation::access_region(ui, auto_id, r, &label);
+    mark_clickable(ui, &resp, auto_id, &label);
     resp.clicked()
 }
 
@@ -250,8 +258,9 @@ fn draw_add_beat_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &SbColors, ac
     let mut cancel = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tl!("New beat:")).size(11.5).color(t.text_dim));
-        let resp =
-            ui.add(egui::TextEdit::singleline(&mut draft).id_salt("storyboard-new-beat").hint_text(tl!("Beat label (e.g. She opens the box)")).desired_width(240.0));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut draft).id_salt("storyboard-new-beat").hint_text(tl!("Beat label (e.g. She opens the box)")).desired_width(240.0),
+        );
         resp.request_focus();
         crate::automation::access_region(ui, "storyboard.addBeat.input", resp.rect, "New beat label");
         if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -261,12 +270,12 @@ fn draw_add_beat_bar(app: &mut FilmcraftApp, ui: &mut egui::Ui, t: &SbColors, ac
             cancel = true;
         }
         let ok = ui.button(tl!("Add"));
-        crate::automation::access_region(ui, "storyboard.addBeat.confirm", ok.rect, "Confirm add beat");
+        mark_clickable(ui, &ok, "storyboard.addBeat.confirm", "Confirm add beat");
         if ok.clicked() {
             commit = true;
         }
         let cn = ui.button(tl!("Cancel"));
-        crate::automation::access_region(ui, "storyboard.addBeat.cancel", cn.rect, "Cancel add beat");
+        mark_clickable(ui, &cn, "storyboard.addBeat.cancel", "Cancel add beat");
         if cn.clicked() {
             cancel = true;
         }
@@ -486,7 +495,12 @@ fn draw_take_card(
         let dot = pos2(thumb_r.min.x + 9.0, thumb_r.min.y + 9.0);
         p.circle_filled(dot, 5.5, Color32::from_rgba_unmultiplied(12, 12, 14, 210));
         p.circle_filled(dot, 4.0, t.accent);
-        crate::automation::access_region(ui, &format!("storyboard.take.{}.{}.new", beat.number, take.item.0), Rect::from_center_size(dot, vec2(12.0, 12.0)), "New take");
+        crate::automation::access_region(
+            ui,
+            &format!("storyboard.take.{}.{}.new", beat.number, take.item.0),
+            Rect::from_center_size(dot, vec2(12.0, 12.0)),
+            "New take",
+        );
     }
 
     // Top-right exclusive star pick button (interacted BEFORE card click consumes pointer)
@@ -496,10 +510,10 @@ fn draw_take_card(
     } else {
         tl!("Star as pick for this beat")
     });
-    crate::automation::access_region(
+    mark_clickable(
         ui,
+        &star_resp,
         &format!("storyboard.take.{}.{}.star", beat.number, take.item.0),
-        star_r,
         if take.starred { "Starred pick" } else { "Star as pick" },
     );
     let star_bg_alpha = if take.starred || star_resp.hovered() { 205 } else { 130 };
@@ -538,7 +552,7 @@ fn draw_take_card(
         accessible.push_str(" (pick)");
     }
     let card_id = format!("storyboard.take.{}.{}", beat.number, take.item.0);
-    crate::automation::access_region(ui, &card_id, card_r, &accessible);
+    mark_clickable(ui, &card_resp, &card_id, &accessible);
 
     // Star click takes priority over opening the card
     if star_resp.clicked() {
