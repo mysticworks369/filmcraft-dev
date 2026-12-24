@@ -595,7 +595,8 @@ fn app_creator(
             }
         }
         let mut app = FilmcraftApp::new(session);
-        app.set_startup_update_check(session_notice.is_none());
+        // A private editor bundle follows its own branch. Keep manual checks available.
+        app.set_startup_update_check(session_notice.is_none() && bundle_resource("dev-profile.txt").is_none());
         if let Some(health) = session_notice {
             // Updated by ArtCraft Launcher, never by the stable updater.
             app.disable_updates();
@@ -691,6 +692,7 @@ fn app_creator(
         }));
         #[cfg(target_os = "macos")]
         {
+            app.hooks.raise_monitor = Some(Box::new(window_raise::raise_monitor));
             let mut raiser = window_raise::ActivationRaiser::new();
             app.hooks.on_frame = Some(Box::new(move || raiser.poll()));
         }

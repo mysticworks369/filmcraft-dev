@@ -88,3 +88,23 @@ impl ActivationRaiser {
         }
     }
 }
+
+/// Restack within the active editor only. Never make a floating window key or
+/// use the system-wide floating level over another application.
+#[cfg(target_os = "macos")]
+pub fn raise_monitor() {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        return;
+    }
+    let Some(key) = app.keyWindow() else { return };
+    let windows = app.windows();
+    let siblings: Vec<_> = windows.iter().filter(|w| w.isVisible() && !w.isMiniaturized() && w.level() == 0 && !std::ptr::eq(&**w, &*key)).collect();
+    for window in &siblings {
+        let name = window.title().to_string();
+        if siblings.len() == 1 || name.contains("Program") || name.contains("Source") {
+            window.orderFront(None);
+        }
+    }
+}

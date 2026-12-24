@@ -80,6 +80,8 @@ pub struct HostHooks {
     /// Per-frame host hook (used on macOS to raise undocked floating windows together when the
     /// user switches back into FilmCraft from another app).
     pub on_frame: Option<Box<dyn FnMut()>>,
+    /// Order the editor's floating monitor in front without moving keyboard focus.
+    pub raise_monitor: Option<Box<dyn FnMut()>>,
     /// Open a file in its default application, or (`true`) reveal it in the file manager (Edit ▸
     /// Edit Original, Help ▸ Reveal Log Files).
     pub open_path: Option<Box<dyn FnMut(&str, bool) -> Result<(), String>>>,

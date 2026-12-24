@@ -283,13 +283,21 @@ impl FilmcraftApp {
 
     /// Clicking the Timeline brings the Program monitor to the front of its tab group, as in
     /// Premiere, so the frame being edited is on show (#3653). The focus stays on the Timeline.
-    /// Only a tab behind another in a docked group: not when Program is floating, closed, already
-    /// in front, in a group the user collapsed (minimized, icon-only column or accordion), or in the
-    /// Timeline's own group (fronting it would hide the Timeline).
+    /// Also follow a floating Source/Program pair. Keep other floating tabs, collapsed
+    /// groups and groups containing a timeline where the editor left them.
     pub(crate) fn raise_program_for_timeline(&mut self) {
         let dock = &self.ui.dock;
+        let floating_pair = dock.floating.iter().any(|window| {
+            !window.column.iconic
+                && window.groups().iter().any(|group| {
+                    !group.minimized
+                        && group.active_panel() == Some(&PanelKind::Source)
+                        && group.panels.contains(&PanelKind::Program)
+                        && !group.panels.iter().any(|p| p.is_timeline())
+                })
+        });
         if dock.is_visible(PanelKind::Program)
-            || tab_group(dock, PanelKind::Program).is_none_or(|group| group.contains(&PanelKind::Timeline) || group.contains(&PanelKind::Timeline2))
+            || (!floating_pair && tab_group(dock, PanelKind::Program).is_none_or(|group| group.iter().any(|p| p.is_timeline())))
         {
             return;
         }
@@ -298,7 +306,7 @@ impl FilmcraftApp {
         if let Err(error) = self.apply_dock(Action::activate(PanelKind::Program)) {
             log::warn!("could not bring the Program monitor to the front: {error}");
         }
-        self.dock_focus = focus;
+        self.dock_focus = focus.filter(|p| !floating_pair || *p != PanelKind::Source);
     }
 
     fn apply_dock_all(&mut self, actions: Vec<Action<PanelKind>>) -> Result<(), String> {
@@ -489,10 +497,24 @@ impl FilmcraftApp {
         // a reopened panel) keeps the focus while key focus stays where it was.
         let last_focused = ctx.data(|data| data.get_temp::<Option<PanelKind>>(key_focus_id())).flatten();
         ctx.data_mut(|data| data.insert_temp(key_focus_id(), output.focused));
-        let focus_moved = output.focused.filter(|panel| last_focused != Some(*panel));
+        // Changing the visible tab also changes the focused group reported by a native
+        // float. That passive change must not take the next keystroke from the timeline.
+        // An explicit press or tab pick still wins below.
+        let focus_moved = output.focused.filter(|panel| {
+            last_focused != Some(*panel)
+                && !(self.ui.focused.is_timeline() && *panel == PanelKind::Program && self.ui.dock.floating.iter().any(|w| w.contains(panel)))
+        });
         if let Some(panel) = pressed.or(output.picked).or(focus_moved) {
             if panel.is_timeline() {
                 self.focus_timeline_pane(panel, None);
+                if pressed.is_some()
+                    && self.ui.dock.is_docked(panel)
+                    && self.ui.dock.is_visible(PanelKind::Program)
+                    && self.dock_windows.iter().any(|(p, v)| matches!(p, PanelKind::Program | PanelKind::Source) && *v != egui::ViewportId::ROOT)
+                    && let Some(raise) = self.hooks.raise_monitor.as_mut()
+                {
+                    raise();
+                }
             } else {
                 self.ui.focused = panel;
             }
@@ -736,6 +758,10 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
             if *panel == PanelKind::Timeline && viewport != egui::ViewportId::ROOT {
                 self.app.native_timeline_file_drop(&child, rect);
             }
+        }
+        // Native floats receive their own key events outside the main frame's shortcut pass.
+        if viewport != egui::ViewportId::ROOT && *panel == PanelKind::Source && !self.blocked && ui.is_enabled() {
+            self.app.floating_source_keys(ui.ctx());
         }
         panels::show(self.app, &mut child, *panel, rect);
         // The end-of-pass IME check of the Program monitor's text editor in its own OS window.

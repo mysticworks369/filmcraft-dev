@@ -503,7 +503,8 @@ fn draw_take_card(
     if star_resp.clicked() {
         actions.push(("storyboard.starTake".into(), json!({"beatId": beat.id.0, "item": take.item.0})));
     } else if card_resp.clicked() {
-        card_resp.request_focus();
+        // The selection ring stays on the take. Keyboard input now belongs to Source.
+        card_resp.surrender_focus();
         app.ui.storyboard.selected = Some((beat.id, take.item));
         actions.push(("source.open".into(), json!({"item": take.item.0})));
         if take.unseen {

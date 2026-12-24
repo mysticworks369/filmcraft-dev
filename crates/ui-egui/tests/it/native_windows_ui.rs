@@ -478,3 +478,28 @@ fn a_floating_program_monitor_composes_and_rearms_its_ime_fence() {
     let after = text(&mut d);
     assert!(after.as_str().is_some_and(|t| t.contains('が')), "the completed fence admits the commit: {after}");
 }
+
+#[test]
+fn floating_source_takes_mark_keys_and_timeline_reveals_program() {
+    use filmcraft_ui_egui::dock::{LayoutExt, PanelKind};
+    let mut d = Driver::new(5);
+    d.float("Program", [900.0, 120.0, 680.0, 520.0]);
+    d.ok("ui.menu.invoke", json!({"id":"window.dockPanel","params":{"panel":"Source","anchor":"Program","zone":"center"}}));
+    d.ok("ui.panel.show", json!({"panel":"Source"}));
+    WINDOW.with(|w| w.borrow_mut().focused = true);
+    d.frames(4);
+    assert!(d.harness.state().ui.dock.is_visible(PanelKind::Source));
+    for (frame, key, mark) in [(3, egui::Key::I, "markIn"), (12, egui::Key::O, "markOut")] {
+        d.ok("engine.execute", json!({"command":"source.setPlayhead","params":{"frame":frame}}));
+        window_frame(&mut d, vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        window_frame(&mut d, vec![egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        let info = d.ok("engine.execute", json!({"command":"source.inspect","params":{}}));
+        assert!(info[mark].is_number(), "{info}");
+        assert_eq!(info[mark], info["playhead"]);
+    }
+    WINDOW.with(|w| w.borrow_mut().focused = false);
+    d.ok("ui.click", json!({"id":"timeline.ruler"}));
+    d.frames(4);
+    assert!(d.harness.state().ui.dock.is_visible(PanelKind::Program));
+    assert_eq!(d.harness.state().ui.focused, PanelKind::Timeline);
+}

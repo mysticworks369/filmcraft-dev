@@ -183,3 +183,22 @@ fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_sav
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn take_hands_mark_shortcuts_to_source() {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 1000.0)));
+    let item = d.app().session.project.items.values().find(|it| it.has_video() && it.as_media().is_some()).unwrap().id;
+    d.exec("storyboard.addTake", json!({"beat":1,"item":item.0}));
+    d.ok("ui.panel.show", json!({"panel":"AI Storyboard"}));
+    d.frames(4);
+    d.ok("ui.click", json!({"id":format!("storyboard.take.1.{}",item.0)}));
+    d.frames(4);
+    assert_eq!(d.app().ui.focused, PanelKind::Source);
+    for (frame, key, mark) in [(2, "I", "markIn"), (8, "O", "markOut")] {
+        d.exec("source.setPlayhead", json!({"frame":frame}));
+        d.ok("ui.key", json!({"key":key}));
+        let info = d.exec("source.inspect", json!({}));
+        assert!(info[mark].is_number(), "{info}");
+        assert_eq!(info[mark], info["playhead"]);
+    }
+}

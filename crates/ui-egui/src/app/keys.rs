@@ -91,6 +91,43 @@ impl FilmcraftApp {
         self.fire_shortcuts(ctx, fire);
     }
 
+    /// Handle the user's actual Source bindings in the child viewport. Leave text
+    /// edits, menu accelerators and keys for unrelated panels to their owners.
+    pub(crate) fn floating_source_keys(&mut self, ctx: &egui::Context) {
+        if self.ui.focused != PanelKind::Source
+            || ctx.current_pass_index() != 0
+            || self.dialog.is_some()
+            || ctx.text_edit_focused()
+            || crate::framework::keyboard_taken(ctx)
+            || !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })))
+        {
+            return;
+        }
+        let fire = ctx.input_mut(|input| {
+            let mut fire = Vec::new();
+            for (mods, key, id, scope) in &self.bindings {
+                if scope.as_deref().is_none_or(|s| s == PanelKind::Source.context_name())
+                    && matches!(
+                        id.as_str(),
+                        "markers.markIn"
+                            | "markers.markOut"
+                            | "markers.clearInOut"
+                            | "playback.toggle"
+                            | "playhead.stepBack"
+                            | "playhead.stepForward"
+                            | "playhead.stepBack5"
+                            | "playhead.stepForward5"
+                    )
+                    && consume_chord(input, *mods, *key, repeats_when_held(id))
+                {
+                    fire.push(id.clone());
+                }
+            }
+            fire
+        });
+        self.fire_shortcuts(ctx, fire);
+    }
+
     /// The binding ids the key presses in `i` fire, consuming those presses.
     fn match_shortcuts(&mut self, i: &mut egui::InputState, text_focused: bool, divider_focused: bool, label_selected: bool) -> Vec<String> {
         // Panel shortcuts of the focused panel override application shortcuts on the same chord.
