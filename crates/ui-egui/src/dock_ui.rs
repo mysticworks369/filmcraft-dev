@@ -500,8 +500,12 @@ impl FilmcraftApp {
         // Changing the visible tab also changes the focused group reported by a native
         // float. That passive change must not take the next keystroke from the timeline.
         // An explicit press or tab pick still wins below.
+        // A native monitor can leave key focus on the old timeline group in
+        // the main window. Only an actual click or tab pick should switch back.
+        let source_active = self.ui.focused == PanelKind::Source && self.ui.dock.is_visible(PanelKind::Source);
         let focus_moved = output.focused.filter(|panel| {
             last_focused != Some(*panel)
+                && !(source_active && (panel.is_timeline() || matches!(panel, PanelKind::Program | PanelKind::Storyboard | PanelKind::Project)))
                 && !(self.ui.focused.is_timeline() && *panel == PanelKind::Program && self.ui.dock.floating.iter().any(|w| w.contains(panel)))
         });
         if let Some(panel) = pressed.or(output.picked).or(focus_moved) {
@@ -516,6 +520,9 @@ impl FilmcraftApp {
                     raise();
                 }
             } else {
+                if panel == PanelKind::Program {
+                    self.stop_source();
+                }
                 self.ui.focused = panel;
             }
         }
@@ -761,6 +768,20 @@ impl DockPanels<PanelKind> for FilmPanels<'_> {
         }
         // Native floats receive their own key events outside the main frame's shortcut pass.
         if viewport != egui::ViewportId::ROOT && *panel == PanelKind::Source && !self.blocked && ui.is_enabled() {
+            // Opening Source focuses the native tab strip, where Space would
+            // activate its previous tab (often Program) before shortcuts run.
+            // Hand keyboard focus to the picture as soon as the tab is shown.
+            if self.app.ui.focused == PanelKind::Source {
+                use craft_ui::runtime::focus;
+                let ctx = ui.ctx();
+                let id = child.scope_id();
+                let mut keys = focus::KeyUse::CANVAS;
+                keys.nudge = false;
+                focus::host_canvas(ctx, id, keys);
+                if !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx) && focus::focused_rec(ctx).is_some_and(|rec| rec.stop.keys.activate.space()) {
+                    focus::request(ctx, focus::FocusTarget::Id(id));
+                }
+            }
             self.app.floating_source_keys(ui.ctx());
         }
         panels::show(self.app, &mut child, *panel, rect);

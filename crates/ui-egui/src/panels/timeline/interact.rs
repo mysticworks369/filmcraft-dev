@@ -1469,20 +1469,21 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
         }
     }
 
-    // ---- double-click any other clip (not on its edge): open its media in the Source monitor at
-    // the matching frame (Premiere); graphic clips have no source to show
+    // Audition the full source. Match Frame still opens at the corresponding edit frame.
     if !double_clicked_fade
         && resp.double_clicked()
         && tool == Tool::Selection
         && let Some(p) = resp.interact_pointer_pos()
         && let Hit::Clip { clip, edge: None, .. } = hit(seq, layout, p)
-        && seq
-            .find_item(clip)
-            .and_then(|(_, it)| app.session.project.item(it.item))
+        && let Some((_, it)) = seq.find_item(clip)
+        && app
+            .session
+            .project
+            .item(it.item)
             .is_some_and(|i| !matches!(i.kind, filmcraft_project::ItemKind::Sequence(_) | filmcraft_project::ItemKind::Graphic { .. }))
-        && let Err(e) = app.session.execute("source.open", json!({"clip": clip.0}))
+        && let Err(e) = app.audition_source(it.item)
     {
-        app.ui.status = e.to_string();
+        app.ui.status = e;
     }
 
     // ---- context menu on clips (right-clicking an unselected clip selects it first); on a clip's

@@ -112,8 +112,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     for (cmd, params) in actions {
-        if let Err(e) = app.session.execute(&cmd, params) {
-            app.ui.status = e.to_string();
+        if let Err(e) = crate::menus::invoke(app, &ctx, &cmd, params) {
+            app.ui.status = e;
         }
     }
 }
@@ -506,7 +506,8 @@ fn draw_take_card(
         // The selection ring stays on the take. Keyboard input now belongs to Source.
         card_resp.surrender_focus();
         app.ui.storyboard.selected = Some((beat.id, take.item));
-        actions.push(("source.open".into(), json!({"item": take.item.0})));
+        let cmd = if card_resp.double_clicked() { "source.audition" } else { "source.open" };
+        actions.push((cmd.into(), json!({"item": take.item.0})));
         if take.unseen {
             actions.push(("storyboard.markSeen".into(), json!({"beatId": beat.id.0, "item": take.item.0, "seen": true})));
         }

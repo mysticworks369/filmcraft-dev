@@ -201,4 +201,11 @@ fn take_hands_mark_shortcuts_to_source() {
         assert!(info[mark].is_number(), "{info}");
         assert_eq!(info[mark], info["playhead"]);
     }
+    for playing in [true, false] {
+        d.ok("ui.key", json!({"key":"Space"}));
+        d.frames(2);
+        assert_eq!(d.app().ui.focused, PanelKind::Source);
+        assert_eq!(d.app().source_playback.clock.playing, playing);
+        assert!(!d.app().playback.playing);
+    }
 }

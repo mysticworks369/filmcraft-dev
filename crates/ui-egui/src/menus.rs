@@ -525,6 +525,11 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
             app.play(if id == "playback.slowForward" { 0.25 } else { -0.25 });
             return Ok(json!({"speed": app.playback.speed}));
         }
+        "source.audition" => {
+            let id = params["item"].as_u64().ok_or("Choose a source clip first")?;
+            app.audition_source(filmcraft_project::ItemId(id))?;
+            return Ok(Value::Null);
+        }
         "source.playback.toggle" => {
             app.toggle_source_play()?;
             return Ok(json!({"playing": app.source_playback.clock.playing}));

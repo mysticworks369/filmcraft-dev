@@ -420,8 +420,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, which: Which)
         crate::panels::source_drag::begin(app, ui, true, true);
     }
     if pic_resp.double_clicked() && which == Which::Source {
-        // (Premiere opens the clip's settings; we show info)
         app.ui.status = name.clone();
+        if let Some(item) = app.session.state.source_item
+            && let Err(error) = app.audition_source(item)
+        {
+            app.ui.status = error;
+        }
     }
 
     // ---- controls row: timecode | zoom | res | wrench | duration

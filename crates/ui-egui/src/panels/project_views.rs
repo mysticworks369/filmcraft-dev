@@ -274,7 +274,7 @@ pub(super) fn item_interactions(app: &mut FilmcraftApp, ui: &egui::Ui, actions: 
         } else if matches!(kind, ItemKind::Script(_)) {
             actions.push(("script.openPanel".into(), json!({"item": id.0})));
         } else {
-            let cmd = if matches!(kind, ItemKind::Sequence(_)) { "sequence.open" } else { "source.open" };
+            let cmd = if matches!(kind, ItemKind::Sequence(_)) { "sequence.open" } else { "source.audition" };
             actions.push((cmd.into(), json!({"item": id.0})));
         }
     }

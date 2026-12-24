@@ -180,6 +180,7 @@ impl FilmcraftApp {
             self.ui.focused = pane;
             return;
         }
+        self.stop_source();
         let prev_active = self.session.state.active_sequence;
         // Preserve the current primary sequence pin before focusing Timeline2 for the first time.
         if pane == PanelKind::Timeline2 && self.ui.timeline1_sequence.is_none() {
@@ -400,6 +401,9 @@ impl FilmcraftApp {
                 filmcraft_engine::Event::OpenSource(_) | filmcraft_engine::Event::CueSource(_) => {
                     panels::script::close_example(self);
                     let cue = matches!(ev, filmcraft_engine::Event::CueSource(_));
+                    if !cue && self.playback.playing {
+                        self.stop();
+                    }
                     let focused = self.ui.focused;
                     // a closed Source panel reopens, and another panel's maximize would hide it
                     if !cue && self.ui.keys.maximized.is_some_and(|p| p != PanelKind::Source) {

@@ -497,9 +497,48 @@ fn floating_source_takes_mark_keys_and_timeline_reveals_program() {
         assert!(info[mark].is_number(), "{info}");
         assert_eq!(info[mark], info["playhead"]);
     }
+    // A source opened from the main window should play immediately even
+    // before the first click on the floating monitor.
+    for playing in [true, false] {
+        for pressed in [true, false] {
+            window_frame(
+                &mut d,
+                vec![egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: Some(egui::Key::Space),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(d.harness.state().ui.focused, PanelKind::Source);
+        assert_eq!(d.harness.state().source_playback.clock.playing, playing, "before clicking picture");
+    }
+    // Deliver actual events to the child viewport, including a press on
+    // the image rather than using main-window coordinates for that press.
+    let pos = rect(&d.element("source.picture")).center();
+    for pressed in [true, false] {
+        window_frame(
+            &mut d,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+    }
+    for (key, playing) in [(egui::Key::Space, true), (egui::Key::Space, false), (egui::Key::L, true), (egui::Key::K, false), (egui::Key::J, true)] {
+        for pressed in [true, false] {
+            window_frame(&mut d, vec![egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        }
+        assert_eq!(d.harness.state().ui.focused, PanelKind::Source);
+        assert_eq!(d.harness.state().source_playback.clock.playing, playing, "{key:?}");
+        assert!(!d.harness.state().playback.playing);
+    }
     WINDOW.with(|w| w.borrow_mut().focused = false);
     d.ok("ui.click", json!({"id":"timeline.ruler"}));
     d.frames(4);
     assert!(d.harness.state().ui.dock.is_visible(PanelKind::Program));
     assert_eq!(d.harness.state().ui.focused, PanelKind::Timeline);
+    assert!(!d.harness.state().source_playback.clock.playing);
 }

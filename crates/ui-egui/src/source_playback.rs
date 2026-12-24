@@ -22,6 +22,18 @@ pub struct SourcePlayback {
 }
 
 impl FilmcraftApp {
+    /// A double-click auditions the media, independent of the timeline edit and
+    /// the saved marks. Keep explicit subclip boundaries and leave stills parked.
+    pub(crate) fn audition_source(&mut self, item: ItemId) -> Result<(), String> {
+        self.session.execute("source.open", json!({"item": item.0})).map_err(|e| e.to_string())?;
+        self.stop_source();
+        let view = source_view(&self.session, item).ok_or("Source item is unavailable")?;
+        if self.session.project.item(view.media).and_then(|it| it.as_media()).is_some_and(|m| m.info.kind == filmcraft_media::MediaKind::Still) {
+            return Ok(());
+        }
+        self.start_source_playback(Some(view.start), Some(view.end), 1.0)
+    }
+
     pub fn toggle_source_play(&mut self) -> Result<(), String> {
         if self.source_playback.clock.playing {
             self.stop_source();
