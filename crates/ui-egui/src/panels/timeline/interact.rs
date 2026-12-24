@@ -1130,15 +1130,14 @@ fn drop_preview_bands(
 /// from a drag that runs in another window.
 fn drop_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
     let viewport = ctx.viewport_id();
-    ctx.pointer_hover_pos()
+    crate::panels::drag_pointer(ctx)
         .or_else(|| (viewport != egui::ViewportId::ROOT).then(|| craft_ui::runtime::windows::WindowHost::of(ctx).pointer_in(viewport)).flatten())
 }
 
 /// Whether the drag over this Timeline ended this frame: released in this window, or, in a
 /// panel's own OS window, in the main window the drag runs in.
 fn drop_released(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.pointer.any_released())
-        || (ctx.viewport_id() != egui::ViewportId::ROOT && ctx.input_for(egui::ViewportId::ROOT, |i| i.pointer.any_released()))
+    crate::panels::drag_released(ctx)
 }
 
 /// Project items, graphics templates, effects and OS files dragged over the Timeline: the
@@ -1147,7 +1146,7 @@ fn drop_released(ctx: &egui::Context) -> bool {
 fn drop_targets(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layout: &Layout) {
     let ctx = ui.ctx().clone();
     let rate = seq.settings.frame_rate;
-    let mods = ctx.input(|i| i.modifiers);
+    let mods = crate::panels::drag_modifiers(&ctx);
     // ---- drops: project items and effects
     if let Some(item) = crate::panels::dragged_project_item(ui)
         && let Some(p) = drop_pointer(&ctx)

@@ -542,3 +542,91 @@ fn floating_source_takes_mark_keys_and_timeline_reveals_program() {
     assert_eq!(d.harness.state().ui.focused, PanelKind::Timeline);
     assert!(!d.harness.state().source_playback.clock.playing);
 }
+
+fn clip_counts(d: &Driver) -> (usize, usize) {
+    let seq = d.app().session.active_sequence().unwrap();
+    (seq.video_tracks.iter().map(|t| t.items.len()).sum(), seq.audio_tracks.iter().map(|t| t.items.len()).sum())
+}
+
+fn drag_from_native_to_main_timeline(panel: &str, from: &str, target_track: &str, update_system_pointer: bool) -> (usize, usize) {
+    let mut d = Driver::new(5);
+    let root = d.app().session.project.root.id.0;
+    d.ok("engine.execute", json!({"command": "project.moveToBin", "params": {"items": [5], "bin": root}}));
+    let place = egui::pos2(900.0, 120.0);
+    d.float(panel, [place.x, place.y, 680.0, 420.0]);
+    assert_eq!(clip_counts(&d), (0, 0));
+    let handle = d.element(from);
+    assert!(handle["window"].is_u64(), "the floated {panel} is in its own OS window: {handle}");
+    let row = d.element(target_track);
+    assert!(row["window"].is_null(), "{row}");
+    let start = rect(&handle).center();
+    let main_target = egui::pos2(rect(&d.element("panel.Timeline")).min.x + d.app().ui.timeline.header_w + 60.0, rect(&row).center().y);
+    assert!(!egui::Rect::from_min_size(place, egui::vec2(680.0, 420.0)).contains(main_target), "target should lie outside floating {panel}");
+    let local_to = main_target - place.to_vec2();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let move_to = |d: &mut Driver, local: egui::Pos2, extra: Vec<egui::Event>| {
+        if update_system_pointer {
+            let desktop = place + local.to_vec2();
+            d.system.set_pointer(Some([desktop.x, desktop.y]));
+        }
+        let mut events = vec![egui::Event::PointerMoved(local)];
+        events.extend(extra);
+        window_frame(d, events);
+    };
+    WINDOW.with(|w| w.borrow_mut().focused = true);
+    move_to(&mut d, start, vec![]);
+    move_to(&mut d, start, vec![button(start, true)]);
+    move_to(&mut d, start + egui::vec2(0.0, 9.0), vec![]);
+    move_to(&mut d, local_to, vec![]);
+    move_to(&mut d, local_to, vec![]);
+    move_to(&mut d, local_to, vec![button(local_to, false)]);
+    d.frames(3);
+    clip_counts(&d)
+}
+
+#[test]
+fn a_source_video_drag_from_its_own_window_drops_on_the_main_timeline() {
+    assert_eq!(drag_from_native_to_main_timeline("Source", "source.drag.video", "timeline.track.V1.target", true), (1, 0));
+    assert_eq!(drag_from_native_to_main_timeline("Source", "source.drag.video", "timeline.track.V1.target", false), (1, 0));
+}
+
+#[test]
+fn a_source_audio_drag_from_its_own_window_drops_on_the_main_timeline() {
+    assert_eq!(drag_from_native_to_main_timeline("Source", "source.drag.audio", "timeline.track.A1.target", true), (0, 1));
+}
+
+#[test]
+fn a_source_both_drag_from_its_own_window_drops_on_the_main_timeline() {
+    assert_eq!(drag_from_native_to_main_timeline("Source", "source.drag.both", "timeline.track.V1.target", true), (1, 1));
+}
+
+#[test]
+fn a_project_item_drag_from_its_own_window_drops_on_the_main_timeline() {
+    assert_eq!(drag_from_native_to_main_timeline("Project", "project.item.5", "timeline.track.V1.target", true), (1, 1));
+}
+
+#[test]
+fn a_source_drag_released_inside_an_overlapping_floating_window_does_not_drop_underneath() {
+    let mut d = Driver::new(5);
+    let row = d.element("timeline.track.V1.target");
+    let tl_panel = rect(&d.element("panel.Timeline"));
+    let under = egui::pos2(tl_panel.min.x + d.app().ui.timeline.header_w + 60.0, rect(&row).center().y);
+    let place = egui::pos2(under.x - 160.0, under.y - 160.0);
+    d.float("Source", [place.x, place.y, 520.0, 360.0]);
+    let handle = d.element("source.drag.both");
+    let start = rect(&handle).center();
+    let local_inside = under - place.to_vec2();
+    let float_rect = egui::Rect::from_min_size(place, egui::vec2(520.0, 360.0));
+    assert!(float_rect.contains(under), "floating Source window should overlap the Timeline target");
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    WINDOW.with(|w| w.borrow_mut().focused = true);
+    d.system.set_pointer(Some([place.x + start.x, place.y + start.y]));
+    window_frame(&mut d, vec![egui::Event::PointerMoved(start)]);
+    window_frame(&mut d, vec![button(start, true)]);
+    window_frame(&mut d, vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 9.0))]);
+    d.system.set_pointer(Some([under.x, under.y]));
+    window_frame(&mut d, vec![egui::Event::PointerMoved(local_inside)]);
+    window_frame(&mut d, vec![button(local_inside, false)]);
+    d.frames(3);
+    assert_eq!(clip_counts(&d), (0, 0), "release over the floating Source window must not drop on the Timeline beneath it");
+}

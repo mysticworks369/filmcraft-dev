@@ -1000,15 +1000,17 @@ fn empty_state(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     // accept drops from the project panel
     if let Some(item) = crate::panels::dragged_project_item(ui)
-        && ui.rect_contains_pointer(rect)
-        && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| app.timeline_drop_target(ui.ctx(), pos))
-        && ui.input(|i| i.pointer.any_released())
+        && let Some(pos) = crate::panels::drag_pointer(ui.ctx())
+        && rect.contains(pos)
+        && app.timeline_drop_target(ui.ctx(), pos)
+        && crate::panels::drag_released(ui.ctx())
     {
         // a multi-selection makes the sequence from its first item and follows it, back to back, in one undo step
         let items: Vec<u64> = crate::panels::dragged_selection(app, item).iter().map(|i| i.0).collect();
         if let Err(e) = app.session.execute("file.newSequence", json!({"fromItems": items})) {
             app.ui.status = e.to_string();
         }
+        crate::panels::clear_drag(ui);
     }
     // OS files dropped on an empty Timeline: import already happened; create a sequence from the first item
     if let Some((items, p, viewport)) = app.pending_timeline_drop.clone()

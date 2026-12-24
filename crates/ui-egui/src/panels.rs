@@ -201,8 +201,16 @@ fn payload_id() -> egui::Id {
     egui::Id::unique("filmcraft-drag-payload")
 }
 
+fn start_drag(ui: &egui::Ui, payload: DragPayload) {
+    let ctx = ui.ctx();
+    let origin = ctx.viewport_id();
+    ctx.data_mut(|d| {
+        d.insert_temp(payload_id(), Some(DragPayloadBox { payload, origin, released_frame: None }));
+        d.remove::<u64>(egui::Id::unique("drag-release-frame"));
+    });
+}
 pub fn start_drag_source(ui: &egui::Ui, source: source_drag::SourceDrag) {
-    ui.ctx().data_mut(|d| d.insert_temp(payload_id(), Some(DragPayloadBox(DragPayload::Source(source)))));
+    start_drag(ui, DragPayload::Source(source));
 }
 pub fn dragged_source(ui: &egui::Ui) -> Option<source_drag::SourceDrag> {
     match payload(ui) {
@@ -211,10 +219,10 @@ pub fn dragged_source(ui: &egui::Ui) -> Option<source_drag::SourceDrag> {
     }
 }
 pub fn start_drag_item(ui: &egui::Ui, item: ItemId) {
-    ui.ctx().data_mut(|d| d.insert_temp(payload_id(), Some(DragPayloadBox(DragPayload::Item(item)))));
+    start_drag(ui, DragPayload::Item(item));
 }
 pub fn start_drag_bin(ui: &egui::Ui, bin: u64) {
-    ui.ctx().data_mut(|d| d.insert_temp(payload_id(), Some(DragPayloadBox(DragPayload::Bin(bin)))));
+    start_drag(ui, DragPayload::Bin(bin));
 }
 pub fn dragged_bin(ui: &egui::Ui) -> Option<u64> {
     match payload(ui) {
@@ -223,7 +231,7 @@ pub fn dragged_bin(ui: &egui::Ui) -> Option<u64> {
     }
 }
 pub fn start_drag_template(ui: &egui::Ui, id: &str, name: &str) {
-    ui.ctx().data_mut(|d| d.insert_temp(payload_id(), Some(DragPayloadBox(DragPayload::Template(id.to_string(), name.to_string())))));
+    start_drag(ui, DragPayload::Template(id.to_string(), name.to_string()));
 }
 pub fn dragged_template(ui: &egui::Ui) -> Option<String> {
     match payload(ui) {
@@ -232,7 +240,7 @@ pub fn dragged_template(ui: &egui::Ui) -> Option<String> {
     }
 }
 pub fn start_drag_effect(ui: &egui::Ui, id: &str) {
-    ui.ctx().data_mut(|d| d.insert_temp(payload_id(), Some(DragPayloadBox(DragPayload::Effect(id.to_string())))));
+    start_drag(ui, DragPayload::Effect(id.to_string()));
 }
 /// Prefix of a dragged effect payload that names a Color Grading preset rather than an effect id.
 pub const LUMETRI_PRESET_PREFIX: &str = "lumetri:";
@@ -242,10 +250,60 @@ pub fn start_drag_lumetri_preset(ui: &egui::Ui, name: &str) {
     start_drag_effect(ui, &format!("{LUMETRI_PRESET_PREFIX}{name}"));
 }
 #[derive(Clone, Debug)]
-struct DragPayloadBox(DragPayload);
+struct DragPayloadBox {
+    payload: DragPayload,
+    origin: egui::ViewportId,
+    released_frame: Option<u64>,
+}
+
+fn drag_state(ctx: &egui::Context) -> Option<DragPayloadBox> {
+    ctx.data(|d| d.get_temp::<Option<DragPayloadBox>>(payload_id())).flatten()
+}
 
 fn payload(ui: &egui::Ui) -> Option<DragPayload> {
-    ui.ctx().data(|d| d.get_temp::<Option<DragPayloadBox>>(payload_id())).flatten().map(|b| b.0)
+    drag_state(ui.ctx()).map(|b| b.payload)
+}
+
+/// The viewport that started the active drag, if any.
+pub fn drag_origin(ctx: &egui::Context) -> Option<egui::ViewportId> {
+    drag_state(ctx).map(|s| s.origin)
+}
+
+/// The active drag's pointer in the current viewport's coordinates. When the drag started in a
+/// different OS window, maps the desktop pointer (or the origin viewport's latest pointer) into
+/// this viewport, returning `None` if it still lies over the floating origin window.
+pub fn drag_pointer(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let viewport = ctx.viewport_id();
+    let Some(origin) = drag_origin(ctx).filter(|origin| *origin != viewport) else {
+        return ctx.pointer_hover_pos();
+    };
+    let host = craft_ui::runtime::windows::WindowHost::of(ctx);
+    let desktop = host.desktop_pointer().or_else(|| {
+        let local = ctx.input_for(origin, |i| i.pointer.latest_pos())?;
+        let facts = host.facts(origin)?;
+        Some(facts.inner.min + local.to_vec2())
+    })?;
+    if origin != egui::ViewportId::ROOT && host.facts(origin).is_some_and(|f| f.outer.unwrap_or(f.inner).contains(desktop)) {
+        return None;
+    }
+    let inner = host.facts(viewport)?.inner;
+    inner.contains(desktop).then(|| egui::Pos2::ZERO + (desktop - inner.min))
+}
+
+/// Whether the active drag was released in this frame (in this viewport or in the origin viewport
+/// of a cross-window drag).
+pub fn drag_released(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_released())
+        || drag_state(ctx).is_some_and(|s| s.released_frame.is_some() || (s.origin != ctx.viewport_id() && ctx.input_for(s.origin, |i| i.pointer.any_released())))
+}
+
+/// Keyboard modifiers active during a drag, combining the current and origin viewports.
+pub fn drag_modifiers(ctx: &egui::Context) -> egui::Modifiers {
+    let local = ctx.input(|i| i.modifiers);
+    match drag_origin(ctx).filter(|origin| *origin != ctx.viewport_id()) {
+        Some(origin) => local | ctx.input_for(origin, |i| i.modifiers),
+        None => local,
+    }
 }
 pub fn dragged_project_item(ui: &egui::Ui) -> Option<ItemId> {
     match payload(ui) {
@@ -298,17 +356,26 @@ pub fn drag_cancelled(ui: &egui::Ui) -> bool {
 
 /// Draw the drag ghost near the pointer and clear the payload after release. Escape cancels it.
 pub fn drag_ghost(app: &FilmcraftApp, ui: &egui::Ui) {
-    if !ui.ctx().input(|i| i.pointer.any_down()) {
-        ui.ctx().data_mut(|d| d.remove::<bool>(cancelled_id()));
-    }
-    let Some(pl) = payload(ui) else { return };
     let ctx = ui.ctx();
-    if crate::framework::escape_pressed(ctx) {
+    let state = drag_state(ctx);
+    let origin = state.as_ref().map_or_else(|| ctx.viewport_id(), |s| s.origin);
+    let other_viewport = origin != ctx.viewport_id();
+    let any_down = ctx.input(|i| i.pointer.any_down()) || (other_viewport && ctx.input_for(origin, |i| i.pointer.any_down()));
+    if !any_down {
+        ctx.data_mut(|d| d.remove::<bool>(cancelled_id()));
+    }
+    let Some(mut state) = state else { return };
+    let escape = crate::framework::escape_pressed(ctx) || (other_viewport && ctx.input_for(origin, |i| i.key_pressed(egui::Key::Escape)));
+    if escape {
         cancel_drag(ui);
         return;
     }
-    if let Some(p) = ctx.pointer_hover_pos() {
-        let label = match &pl {
+    if other_viewport {
+        ctx.request_repaint();
+    }
+    let pl = &state.payload;
+    if let Some(p) = drag_pointer(ctx) {
+        let label = match pl {
             DragPayload::Item(i) => match dragged_selection(app, *i).len() {
                 1 => app.session.project.item(*i).map(|x| x.name.clone()).unwrap_or_default(),
                 n => format!("{n} items"),
@@ -335,21 +402,18 @@ pub fn drag_ghost(app: &FilmcraftApp, ui: &egui::Ui) {
         painter.rect_filled(r, 4.0, Color32::from_black_alpha(200));
         painter.text(r.center(), Align2::CENTER_CENTER, label, Tokens::ui(11.5), Color32::WHITE);
     }
-    if ctx.input(|i| i.pointer.any_released()) {
-        // cleared next frame so drop targets see the release this frame
-        let f = ctx.cumulative_frame_nr();
-        let k = egui::Id::unique("drag-release-frame");
-        match ctx.data(|d| d.get_temp::<u64>(k)) {
-            Some(prev) if prev < f => {
-                clear_drag(ui);
-                ctx.data_mut(|d| d.remove::<u64>(k));
-            }
-            None => {
-                ctx.data_mut(|d| d.insert_temp(k, f));
-            }
-            Some(_) => {}
+    let f = ctx.cumulative_frame_nr();
+    let released_now = ctx.input(|i| i.pointer.any_released()) || (other_viewport && ctx.input_for(origin, |i| i.pointer.any_released()));
+    if let Some(prev) = state.released_frame {
+        // cleared next frame so drop targets see the release for a full pass
+        if prev < f {
+            clear_drag(ui);
         }
-    } else if !ctx.input(|i| i.pointer.any_down()) {
+    } else if released_now {
+        state.released_frame = Some(f);
+        ctx.data_mut(|d| d.insert_temp(payload_id(), Some(state)));
+        ctx.request_repaint();
+    } else if !any_down {
         clear_drag(ui);
     }
 }
