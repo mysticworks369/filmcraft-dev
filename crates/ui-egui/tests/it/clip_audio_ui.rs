@@ -546,3 +546,36 @@ fn audio_panner_keyframes_and_clip_keyframes_context_menu() {
     d.click("timeline.track.A1.clipLane");
     assert!(d.find(&format!("timeline.clip.{}.volume", pair.audio)).is_some(), "single bar cycled back to Volume");
 }
+
+#[test]
+fn transition_context_menu_clears_and_fade_handles_ignore_track_select_tool() {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 980.0)));
+    d.ok("ui.set", json!({"timeline": {"pps": 80.0, "videoTrackHeight": 64.0, "audioTrackHeight": 64.0}, "focused": "Timeline"}));
+    d.frames(3);
+    let v1_id = d.exec("sequence.inspect", json!({}))["video"][0]["items"][0]["clip"].as_u64().unwrap();
+    let trn_id = d.exec("effects.apply", json!({"clip": v1_id, "effect": "cross_dissolve", "edge": "in"}))["transition"].as_u64().unwrap();
+    d.frames(3);
+
+    // Right-clicking the transition selects it and exposes Clear in its dedicated context menu.
+    d.ok("ui.click", json!({"id": format!("timeline.transition.{trn_id}"), "button": "right"}));
+    d.frames(3);
+    assert!(d.find("timeline.transitionMenu.setDuration").is_some(), "transition context menu offers Set Transition Duration");
+    assert!(d.find("timeline.transitionMenu.edit.clear").is_some(), "transition context menu offers Clear");
+    d.click("timeline.transitionMenu.edit.clear");
+    d.frames(3);
+    assert!(
+        !d.harness.state().session.active_sequence().unwrap().video_tracks[0].transitions.iter().any(|t| t.id.0 == trn_id),
+        "clicking Clear in transition menu removes transition {trn_id} (sel={:?}, tr_sel={:?}, status={})",
+        d.harness.state().session.state.selection,
+        d.harness.state().session.state.transition_selection,
+        d.harness.state().ui.status
+    );
+
+    // Dragging a clip corner fade handle while Track Select Forward is active must NOT start a fade.
+    let a1_id = d.exec("sequence.inspect", json!({}))["audio"][0]["items"][0]["clip"].as_u64().unwrap();
+    let fade_in = d.rect(&format!("timeline.clip.{a1_id}.fadeIn"));
+    d.ok("ui.set", json!({"tool": "TrackSelectForward"}));
+    d.frames(2);
+    d.drag(centre(fade_in), (32.0, 0.0));
+    assert_eq!(d.item(a1_id).fades.fade_in, filmcraft_time::Tick::ZERO, "Track Select Forward must not pull a corner fade");
+}

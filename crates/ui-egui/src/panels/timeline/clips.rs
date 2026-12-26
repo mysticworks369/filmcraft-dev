@@ -403,13 +403,14 @@ fn draw_clip_fades(app: &mut FilmcraftApp, ctx: &egui::Context, clip_p: &egui::P
         _ => None,
     };
     let hover = ctx.input(|i| i.pointer.hover_pos());
-    let hovered_clip = hover.is_some_and(|hp| body.contains(hp));
+    let fade_tool = app.ui.tool == crate::state::Tool::Selection && !ctx.input(|i| i.modifiers.command || i.modifiers.shift);
+    let hovered_clip = fade_tool && hover.is_some_and(|hp| body.contains(hp));
     let in_rect = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, filmcraft_edit::Edge::In);
     let out_rect = crate::panels::timeline_hit::fade_handle_rect(body, fades.fade_in, fades.fade_out, it.duration, filmcraft_edit::Edge::Out);
     let active_in = dragging_edge == Some(filmcraft_edit::Edge::In)
-        || (dragging_edge.is_none() && in_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp))));
+        || (fade_tool && dragging_edge.is_none() && in_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(2.5, 2.0)).contains(hp))));
     let active_out = dragging_edge == Some(filmcraft_edit::Edge::Out)
-        || (dragging_edge.is_none() && out_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(1.5, 0.5)).contains(hp))));
+        || (fade_tool && dragging_edge.is_none() && out_rect.is_some_and(|hr| hover.is_some_and(|hp| hr.expand2(vec2(2.5, 2.0)).contains(hp))));
 
     let dur_f = it.duration.0 as f64;
     const STEPS: usize = 16;
@@ -538,7 +539,7 @@ pub(super) fn draw_transition(p: &egui::Painter, r: Rect, trn: &filmcraft_projec
     }
     cp.rect_stroke(r, 0.0, Stroke::new(1.0, Color32::from_rgb(0xeb, 0xeb, 0xeb)), StrokeKind::Inside);
     if selected {
-        cp.rect_stroke(r, 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+        cp.rect_stroke(r, 0.0, Stroke::new(2.0, t.hot_text), StrokeKind::Inside);
     }
     if r.width() > 34.0 && !audio {
         let name = trn.effect.def().map(|d| d.name).unwrap_or(&trn.effect.effect);

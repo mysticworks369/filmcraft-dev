@@ -22,6 +22,10 @@ const ROW_H: f32 = 22.0;
 /// laid out for at least 260 points (values from 150 points in, the reset button at the end).
 const MIN_LIST_W: f32 = 260.0;
 const MIN_LANE_W: f32 = 60.0;
+/// Horizontal padding inside the keyframe lane so diamonds at 0% and 100% stay fully visible and clickable.
+const LANE_PAD_X: f32 = 10.0;
+/// Right-side gutter reserved for the vertical scrollbar so it never overlaps the final keyframe.
+const LANE_SCROLLBAR_W: f32 = 14.0;
 /// Keyframe lane header: the time ruler (beside the Source / Sequence pills) and the clip's bar.
 const RULER_H: f32 = 24.0;
 const CLIP_BAR_H: f32 = 18.0;
@@ -429,8 +433,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     // the divider between the effect list and the keyframe area; dragging it sets the list's width
     // (#643), each side keeping a minimum width
-    // (the keyframe area has 4 points of margin left of it and 6 right)
-    let max_list = (rect.width() - MIN_LANE_W - 10.0).max(MIN_LIST_W);
+    // (the keyframe area has 4 points left, inner keyframe padding on both sides, a scrollbar gutter right, and 2 right)
+    let max_list = (rect.width() - MIN_LANE_W - 2.0 * LANE_PAD_X - LANE_SCROLLBAR_W - 6.0).max(MIN_LIST_W);
     let list_w = if app.ui.effect_controls_split > 0.0 { app.ui.effect_controls_split } else { (rect.width() * 0.58).max(260.0) };
     let list_w = list_w.clamp(MIN_LIST_W, max_list);
     let split = rect.min.x + list_w;
@@ -454,25 +458,35 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let mut view = EcView::from_app(app);
     // keyframe lane header, as Premiere's: a time ruler over the clip's stretch of the sequence,
-    // which the playhead's handle rides on, and the clip's bar under it
-    let lane = Rect::from_min_max(pos2(split + 4.0, rect.min.y + 4.0), pos2(rect.max.x - 6.0, rect.max.y - 26.0));
-    handle_lane_zoom_pan(ui, lane, &mut view);
+    // which the playhead's handle rides on, and the clip's bar under it. Reserve a right gutter
+    // for the vertical scrollbar and horizontal padding inside the lane so 0% / 100% diamonds stay
+    // fully visible and clickable.
+    let lane_outer = Rect::from_min_max(
+        pos2(split + 4.0, rect.min.y + 4.0),
+        pos2((rect.max.x - LANE_SCROLLBAR_W - 2.0).max(split + 24.0), rect.max.y - 26.0),
+    );
+    let lane = Rect::from_min_max(
+        pos2(lane_outer.min.x + LANE_PAD_X, lane_outer.min.y),
+        pos2((lane_outer.max.x - LANE_PAD_X).max(lane_outer.min.x + LANE_PAD_X + 1.0), lane_outer.max.y),
+    );
+    let ruler_clip = it.clone();
+    handle_lane_zoom_pan(ui, lane_outer, &mut view);
     view.save(app);
-    ui.painter().rect_filled(lane, 0.0, t.tl_bg);
-    let lx = |tk: Tick| -> f32 { view.x_of(lane, &it, tk) };
+    ui.painter().rect_filled(lane_outer, 0.0, t.tl_bg);
+    let lx = |tk: Tick| -> f32 { view.x_of(lane, &ruler_clip, tk) };
     let rate = seq.settings.frame_rate;
-    let ruler = Rect::from_min_max(lane.min, pos2(lane.max.x, lane.min.y + RULER_H));
+    let ruler = Rect::from_min_max(pos2(lane_outer.min.x, lane_outer.min.y), pos2(lane_outer.max.x, lane_outer.min.y + RULER_H));
     let bar = Rect::from_min_max(pos2(lane.min.x, ruler.max.y + 4.0), pos2(lane.max.x, ruler.max.y + 4.0 + CLIP_BAR_H));
-    let scrub = Rect::from_min_max(ruler.min, bar.max);
+    let scrub = Rect::from_min_max(ruler.min, pos2(lane_outer.max.x, bar.max.y));
     app.auto.add("effectControls.lane", lane, "keyframe lane");
-    app.auto.add("effectControls.ruler", scrub, "time ruler");
+    app.auto.add("effectControls.ruler", Rect::from_min_max(lane.min, pos2(lane.max.x, bar.max.y)), "time ruler");
     let body = Rect::from_min_max(pos2(rect.min.x, head.max.y + 4.0), pos2(split, rect.max.y - 26.0));
     let mut actions: Vec<(String, Value)> = Vec::new();
-    let selection_area = Rect::from_min_max(pos2(lane.min.x, bar.max.y), lane.max).intersect(ui.clip_rect());
+    let selection_area = Rect::from_min_max(pos2(lane_outer.min.x, bar.max.y), lane_outer.max).intersect(ui.clip_rect());
     let mut keys = Interaction::begin(app, ui, selection_area, clip.0, view.span());
     // the rows span the list and the keyframe area: the wheel scrolls anywhere over them and the
-    // scrollbar sits at the panel's right edge (#643)
-    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(lane.max.x, body.max.y))).id_salt("ec-body"));
+    // scrollbar sits in its dedicated gutter at the panel's right edge (#643)
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(body.min, pos2(rect.max.x - 2.0, body.max.y))).id_salt("ec-body"));
     bui.set_clip_rect(Rect::from_min_max(body.min, pos2(rect.max.x, body.max.y)));
     let scroll_out = egui::ScrollArea::vertical().id_salt("ec-scroll").auto_shrink([false, false]).show(&mut bui, |bui| {
         for (clip, it, kind) in &clips {
@@ -593,13 +607,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 }
                 for pd in &def.params {
                     let mut rows = |bui: &mut egui::Ui| {
-                        param_row(app, bui, body, clip, idx, e, None, pd, mt_now, &mut actions, &lane, &lx, it, &mut keys);
+                        param_row(app, bui, body, clip, idx, e, None, pd, mt_now, &mut actions, &lane, &lx, it, &ruler_clip, &mut keys);
                         if app.ui.expanded_fx.contains(&graph_key(clip, idx, pd.id))
                             && let Some(param) = e.params.get(pd.id)
                             && param.is_animated()
                             && graphable(&param.value)
                         {
-                            graph_rows(app, bui, body, clip, idx, None, pd, param, &lane, it, &mut actions);
+                            graph_rows(app, bui, body, clip, idx, None, pd, param, &lane, it, &ruler_clip, &mut actions);
                         }
                     };
                     // Scale Width while Uniform Scale is on: greyed out, neither its value nor its
@@ -612,7 +626,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     }
                 }
                 if crate::panels::masks::maskable(e) {
-                    crate::panels::masks::effect_rows(app, bui, body, clip, idx, e, mt_now, &mut actions, &lane, &lx, it, &mut keys);
+                    crate::panels::masks::effect_rows(app, bui, body, clip, idx, e, mt_now, &mut actions, &lane, &lx, it, &ruler_clip, &mut keys);
                 }
             }
         }
@@ -620,8 +634,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let _ = scroll_out;
     // the ruler and the clip's bar, painted after the rows so rows scrolled up under them (their
     // lines and keyframes) stay hidden
-    ui.painter().rect_filled(Rect::from_min_max(lane.min, pos2(lane.max.x, bar.max.y)), 0.0, t.tl_bg);
-    paint_ruler(ui.painter(), ruler, &it, rate, seq.settings.drop_frame, view, &t);
+    ui.painter().rect_filled(Rect::from_min_max(lane_outer.min, pos2(lane_outer.max.x, bar.max.y)), 0.0, t.tl_bg);
+    paint_ruler(ui.painter(), lane, ruler, &ruler_clip, rate, seq.settings.drop_frame, view, &t);
     ui.painter().rect_filled(bar.shrink2(vec2(0.0, 2.0)), 2.0, t.clip_bar_bg);
     ui.painter().with_clip_rect(bar).text(pos2(bar.min.x + 4.0, bar.center().y), Align2::LEFT_CENTER, &it.name, Tokens::ui(10.0), t.text);
     // click or drag anywhere on the ruler (or the bar) to move the playhead (after the rows, which
@@ -630,7 +644,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if (sresp.dragged() || sresp.clicked())
         && let Some(pos) = sresp.interact_pointer_pos()
     {
-        let tk = rate.snap_nearest(view.tick_of(lane, &it, pos.x)).clamp(it.start, last_playable_frame(&it, rate));
+        let tk = rate.snap_nearest(view.tick_of(lane, &ruler_clip, pos.x)).clamp(ruler_clip.start, last_playable_frame(&ruler_clip, rate));
         app.stop_for_scrub();
         app.session.set_playhead(tk);
     }
@@ -644,13 +658,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().line_segment([pos2(split + 1.5, rect.min.y), pos2(split + 1.5, rect.max.y - 26.0)], Stroke::new(1.0, dcol));
     app.auto.add("effectControls.divider", divider, "divider");
     // playhead: a handle on the ruler and a line down the lane, while it is visible in the zoomed lane
-    let ph_norm = view.norm_of(&it, ph);
-    if ph >= it.start && ph <= it.end() && (-0.005..=1.005).contains(&ph_norm) {
+    let ph_norm = view.norm_of(&ruler_clip, ph);
+    if ph >= ruler_clip.start && ph <= ruler_clip.end() && (-0.005..=1.005).contains(&ph_norm) {
         let px = lx(ph).clamp(lane.min.x, lane.max.x);
         let (top, tip) = (ruler.max.y - 13.0, ruler.max.y);
         let head = vec![pos2(px - 5.0, top), pos2(px + 5.0, top), pos2(px + 5.0, tip - 5.0), pos2(px, tip), pos2(px - 5.0, tip - 5.0)];
         ui.painter().add(egui::Shape::convex_polygon(head, t.playhead, Stroke::NONE));
-        ui.painter().line_segment([pos2(px, tip), pos2(px, lane.max.y)], Stroke::new(1.0, t.playhead));
+        ui.painter().line_segment([pos2(px, tip), pos2(px, lane_outer.max.y)], Stroke::new(1.0, t.playhead));
         app.auto.add("effectControls.playhead", Rect::from_min_max(pos2(px - 5.0, top), pos2(px + 5.0, tip)), "playhead");
     }
     // footer timecode + keyframe zoom/pan bar (#641 / #645)
@@ -658,7 +672,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let tc = filmcraft_time::format_time(ph, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48000);
     let tc_text = if view.span() < 0.995 { format!("{tc}  ({:.1}×)", 1.0 / view.span()) } else { tc };
     ui.painter().text(pos2(rect.min.x + 10.0, footer_y), Align2::LEFT_CENTER, tc_text, Tokens::mono(12.5), t.timecode);
-    draw_zoom_bar(app, ui, lane, footer_y, &mut view);
+    draw_zoom_bar(app, ui, lane_outer, footer_y, &mut view);
     view.save(app);
     keys.finish(app, ui);
     run(app, ui.ctx(), actions);
@@ -669,7 +683,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 /// between rows, so each row sits centred between its two lines.
 pub(crate) fn row_line(ui: &egui::Ui, r: Rect, lane: &Rect, t: &Tokens) {
     let y = r.max.y + ui.spacing().item_spacing.y / 2.0;
-    ui.painter().line_segment([pos2(r.min.x, y), pos2(lane.max.x, y)], Stroke::new(1.0, t.separator));
+    ui.painter().line_segment([pos2(r.min.x, y), pos2(lane.max.x + LANE_PAD_X, y)], Stroke::new(1.0, t.separator));
 }
 
 /// A row's label, cut off with "…" where it would run into what follows it, as Premiere does when
@@ -713,11 +727,11 @@ fn seq_name(app: &FilmcraftApp) -> String {
 
 /// The keyframe lane's time ruler: ticks and sequence timecode across the visible zoomed stretch
 /// of the clip.
-fn paint_ruler(p: &egui::Painter, ruler: Rect, it: &TrackItem, rate: filmcraft_time::FrameRate, drop_frame: bool, view: EcView, t: &Tokens) {
+fn paint_ruler(p: &egui::Painter, lane: Rect, ruler: Rect, it: &TrackItem, rate: filmcraft_time::FrameRate, drop_frame: bool, view: EcView, t: &Tokens) {
     let p = p.with_clip_rect(ruler);
     let dur = it.duration.0.max(1) as f64;
     let visible_dur = (dur * view.span()).max(1.0);
-    let frame_px = ruler.width() as f64 * rate.frame_duration().0.max(1) as f64 / visible_dur;
+    let frame_px = lane.width() as f64 * rate.frame_duration().0.max(1) as f64 / visible_dur;
     let base = rate.timecode_base();
     let steps = [
         1,
@@ -753,7 +767,7 @@ fn paint_ruler(p: &egui::Painter, ruler: Rect, it: &TrackItem, rate: filmcraft_t
             if f > f1 {
                 break;
             }
-            let x = view.x_of(ruler, it, rate.tick_of(f));
+            let x = view.x_of(lane, it, rate.tick_of(f));
             p.line_segment([pos2(x, base_y - h), pos2(x, base_y)], Stroke::new(1.0, t.tl_ruler_tick));
             if labelled {
                 let label = filmcraft_time::format_time(rate.tick_of(f), rate, drop_frame, filmcraft_time::TimeDisplay::Timecode, 48000);
@@ -887,6 +901,7 @@ pub(crate) fn param_row(
     lane: &Rect,
     lx: &dyn Fn(Tick) -> f32,
     it: &TrackItem,
+    ruler_clip: &TrackItem,
     keys: &mut Interaction,
 ) {
     let _ = lx;
@@ -992,10 +1007,10 @@ pub(crate) fn param_row(
     if param.is_animated() {
         let view = EcView::from_app(app);
         let y = r.center().y;
-        let lane_painter = ui.painter().with_clip_rect(*lane);
+        let lane_painter = ui.painter().with_clip_rect(lane.expand2(vec2(LANE_PAD_X, 0.0)));
         for k in &param.keyframes {
             let tl = timeline_time_of(it, k.time);
-            let f = view.norm_of(it, tl);
+            let f = view.norm_of(ruler_clip, tl);
             if !(-0.02..=1.02).contains(&f) {
                 continue;
             }
@@ -1003,7 +1018,7 @@ pub(crate) fn param_row(
             let original = Rect::from_center_size(pos2(lane.min.x + f * lane.width(), y), vec2(15.0, 15.0));
             let resp = ui.interact(original.expand(2.0), id, Sense::click_and_drag());
             let reference = KeyframeRef { clip: clip.0, effect: idx, param: pd.id.to_string(), mask, time: k.time };
-            let kr = keys.key(app, ui, reference.clone(), it, *lane, original, &resp, k.interp);
+            let kr = keys.key(app, ui, reference.clone(), it, ruler_clip.duration, *lane, original, &resp, k.interp);
             app.auto.add(&format!("effectControls.{}.{}.keyframe.{}", e.effect, pkey, k.time.0), kr, "keyframe");
             let selected = app.ui.keyframe_selection.contains(&reference);
             let col = if selected { t.hot_text } else { Color32::from_rgb(0xb0, 0xb0, 0xb0) };
@@ -1687,6 +1702,7 @@ pub(crate) fn graph_rows(
     param: &filmcraft_project::Param,
     lane: &Rect,
     it: &TrackItem,
+    ruler_clip: &TrackItem,
     actions: &mut Vec<(String, Value)>,
 ) {
     let t = app.tokens;
@@ -1700,8 +1716,8 @@ pub(crate) fn graph_rows(
     let (velr, _) = ui.allocate_exact_size(vec2(body.width(), 64.0), Sense::hover());
     row_line(ui, velr, lane, &t);
     let view = EcView::from_app(app);
-    let dur = it.duration.0.max(1) as f64;
-    let to_media = |lane_f: f64| it.effect_time_at(it.start + Tick(((view.start + lane_f * view.span()) * dur).round() as i64));
+    let dur = ruler_clip.duration.0.max(1) as f64;
+    let to_media = |lane_f: f64| it.effect_time_at(ruler_clip.start + Tick(((view.start + lane_f * view.span()) * dur).round() as i64));
     let x_of = |f: f32| lane.min.x + f * lane.width();
     // samples: one row of curve values per sample (a point's NaN "auto" coordinate is skipped)
     let n = (lane.width() / 2.0).max(8.0) as usize;
@@ -1741,7 +1757,7 @@ pub(crate) fn graph_rows(
         && let Some(pos) = plot.interact_pointer_pos()
     {
         let rate = app.session.active_sequence().map(|q| q.settings.frame_rate).unwrap_or_default();
-        let mut timeline = rate.snap_nearest(view.tick_of(*lane, it, pos.x));
+        let mut timeline = rate.snap_nearest(view.tick_of(*lane, ruler_clip, pos.x));
         let last = last_playable_frame(it, rate);
         if timeline > last {
             timeline = last;
@@ -1831,7 +1847,7 @@ pub(crate) fn graph_rows(
     p.text(pos2(velr.max.x - 30.0, varea.min.y + 6.0), Align2::RIGHT_CENTER, format!("{vmax:.1}/s"), Tokens::ui(10.0), t.text_dim);
     let p = p.clone();
     // keyframes + handles
-    draw_graph_keyframes(app, ui, &p, clip, idx, mask, pd, param, it, lane, lo, hi, area, actions);
+    draw_graph_keyframes(app, ui, &p, clip, idx, mask, pd, param, it, ruler_clip, lane, lo, hi, area, actions);
 }
 
 /// One parameter's keyframe diamonds on its graph, with the Bezier influence handles.
@@ -1846,6 +1862,7 @@ fn draw_graph_keyframes(
     pd: &filmcraft_project::ParamDef,
     param: &filmcraft_project::Param,
     it: &TrackItem,
+    ruler_clip: &TrackItem,
     lane: &Rect,
     lo: f64,
     hi: f64,
@@ -1854,7 +1871,7 @@ fn draw_graph_keyframes(
 ) {
     let t = app.tokens;
     let view = EcView::from_app(app);
-    let to_f = |m: Tick| view.norm_of(it, it.timeline_time_of(m));
+    let to_f = |m: Tick| view.norm_of(ruler_clip, it.timeline_time_of(m));
     let x_of = |f: f32| lane.min.x + f * lane.width();
     let y_of = |v: f64| area.max.y - ((v - lo) / (hi - lo)) as f32 * area.height();
     let v_of = |y: f32| lo + ((area.max.y - y) / area.height()) as f64 * (hi - lo);

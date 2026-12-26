@@ -354,7 +354,7 @@ fn hover_cursor(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence, layou
             match (tool, g) {
                 (_, Grab::Edge { .. }) => CursorIcon::ResizeColumn,
                 (_, Grab::Marker { .. }) => CursorIcon::Grab,
-                (_, Grab::Fade { .. }) => CursorIcon::Default,
+                (_, Grab::Fade { .. }) => CursorIcon::ResizeHorizontal,
                 (Tool::Selection, Grab::Other(Hit::Transition { edge: Some(_), .. })) => CursorIcon::ResizeColumn,
                 (Tool::Selection, Grab::Other(Hit::Transition { edge: None, .. })) => CursorIcon::Grab,
                 (_, Grab::Other(Hit::WorkArea { edge: Some(_) })) => CursorIcon::ResizeColumn,
@@ -1527,9 +1527,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             ctx.data_mut(|d| d.insert_temp(gap_menu_id, false));
         }
     }
-    // right-clicking a corner fade handle or clip marker opens its dedicated menu
+    // right-clicking a corner fade handle, clip marker, or transition opens its dedicated menu
     let fade_menu_id = ui.make_persistent_id("timeline.fadeMenu.target");
     let clip_marker_menu_id = ui.make_persistent_id("timeline.clipMarkerMenu.target");
+    let transition_menu_id = ui.make_persistent_id("timeline.transitionMenu.target");
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -1545,11 +1546,32 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             None
         };
         ctx.data_mut(|d| d.insert_temp(clip_marker_menu_id, cm_target));
+        let trn_target = if fade_target.is_none() && cm_target.is_none() {
+            match hit_secondary(seq, layout, p) {
+                Hit::Transition { id, .. } => {
+                    if !app.session.state.transition_selection.contains(&id) {
+                        let _ = app.session.execute("timeline.select", json!({"transitions": [id.0]}));
+                    }
+                    Some(id)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        ctx.data_mut(|d| d.insert_temp(transition_menu_id, trn_target));
+        if trn_target.is_some() {
+            ctx.data_mut(|d| {
+                d.insert_temp::<Option<EditPointTarget>>(edit_point_menu_id, None);
+                d.insert_temp(gap_menu_id, false);
+            });
+        }
     }
     if resp.secondary_clicked()
         && let Some(p) = resp.interact_pointer_pos()
         && ctx.data(|d| d.get_temp::<Option<(ClipId, filmcraft_edit::Edge)>>(fade_menu_id)).flatten().is_none()
         && ctx.data(|d| d.get_temp::<Option<(ClipId, MarkerId)>>(clip_marker_menu_id)).flatten().is_none()
+        && ctx.data(|d| d.get_temp::<Option<filmcraft_project::TransitionId>>(transition_menu_id)).flatten().is_none()
         && let Hit::Clip { clip, edge, track } = hit_secondary(seq, layout, p)
     {
         ctx.data_mut(|d| d.insert_temp(menu_clip_id, clip));
@@ -1584,6 +1606,10 @@ pub(super) fn interact(app: &mut FilmcraftApp, ui: &mut egui::Ui, seq: &Sequence
             }
             if let Some((clip, mid)) = ctx.data(|d| d.get_temp::<Option<(ClipId, MarkerId)>>(clip_marker_menu_id)).flatten() {
                 clip_marker_menu(app, ui, clip, mid);
+                return;
+            }
+            if let Some(trn_id) = ctx.data(|d| d.get_temp::<Option<filmcraft_project::TransitionId>>(transition_menu_id)).flatten() {
+                super::menus::transition_menu(app, &ctx, ui, trn_id);
                 return;
             }
             if let Some(marker) = ctx.data(|d| d.get_temp::<Option<MarkerId>>(marker_menu_id)).flatten() {

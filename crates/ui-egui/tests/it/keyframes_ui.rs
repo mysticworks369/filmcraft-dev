@@ -1040,3 +1040,61 @@ fn edit_clear_menu_deletes_selected_effect_controls_keyframes() {
     d.exec("edit.undo", json!({}));
     assert_eq!(d.parameter(&clip, "motion", "scale").keyframes.len(), 4, "undo restores all 3 keyframes");
 }
+
+#[test]
+fn effect_controls_final_keyframe_clears_scrollbar_and_audio_aligns_with_playhead() {
+    let (mut d, clip) = Driver::demo();
+    let rate = d.harness.state().session.sequence_rate();
+    // Place a keyframe at the final frame of the clip and verify it stays clear of the scrollbar gutter.
+    let end_time = clip.start + clip.duration - rate.frame_duration().0;
+    d.exec("effects.setParam", json!({"clip": clip.id, "effect": "motion", "param": "scale", "value": 125.0, "keyframe": true, "time": end_time}));
+    d.frames(3);
+    let end_media = {
+        let it = d.harness.state().session.active_sequence().unwrap().find_item(ClipId(clip.id)).unwrap().1;
+        it.source_time_at(Tick(end_time)).0
+    };
+    let panel = d.rect("panel.EffectControls");
+    let final_kf = d.rect(&format!("effectControls.motion.scale.keyframe.{end_media}"));
+    assert!(
+        final_kf[0] + final_kf[2] < panel[0] + panel[2] - 12.0,
+        "final keyframe must sit left of the vertical scrollbar gutter: kf={final_kf:?}, panel={panel:?}"
+    );
+
+    // Linked Audio clip slightly longer than Video (+0.5 frames, like AAC padding) must still align
+    // its keyframe diamond dead-center on the Video ruler's playhead when zoomed in.
+    let audio_id = {
+        let seq = d.harness.state().session.active_sequence().unwrap();
+        let v = seq.find_item(ClipId(clip.id)).unwrap().1;
+        let link = v.link.expect("demo clip has linked audio");
+        seq.audio_tracks.iter().flat_map(|t| t.items.iter()).find(|a| a.link == Some(link)).map(|a| a.id).expect("linked audio clip")
+    };
+    let half_frame = rate.frame_duration().0 / 2;
+    d.harness
+        .state_mut()
+        .session
+        .edit_sequence("Test pad audio duration", |seq, _, _| {
+            for tr in &mut seq.audio_tracks {
+                tr.items.retain(|it| it.id == audio_id);
+            }
+            if let Some((_, a)) = seq.find_item_mut(audio_id) {
+                a.duration = Tick(clip.duration + half_frame * 20);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mid_time = clip.start + (clip.duration / 2);
+    let mid_snapped = d.seek(Tick(mid_time).seconds());
+    d.exec("effects.setParam", json!({"clip": audio_id.0, "effect": "volume", "param": "level", "value": -6.0, "keyframe": true, "time": mid_snapped}));
+    let audio_media = {
+        let it = d.harness.state().session.active_sequence().unwrap().find_item(audio_id).unwrap().1;
+        it.source_time_at(Tick(mid_snapped)).0
+    };
+    d.harness.state_mut().ui.effect_controls_view = (0.42, 0.58);
+    d.frames(3);
+    d.reveal(&format!("effectControls.volume.level.keyframe.{audio_media}"));
+    let ph = d.rect("effectControls.playhead");
+    let akf = d.rect(&format!("effectControls.volume.level.keyframe.{audio_media}"));
+    let ph_cx = ph[0] + ph[2] * 0.5;
+    let kf_cx = akf[0] + akf[2] * 0.5;
+    assert!((kf_cx - ph_cx).abs() <= 1.0, "audio keyframe diamond must align with playhead when zoomed: kf_cx={kf_cx}, ph_cx={ph_cx}");
+}

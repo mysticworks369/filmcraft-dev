@@ -23,7 +23,7 @@ use crate::icons::{self, Icon};
 use crate::state::{AudioClipLane, KeyframeRef, TimelineView, Tool, VideoClipLane};
 use crate::theme::Tokens;
 
-const LINE_HIT_PX: f32 = 6.0;
+const LINE_HIT_PX: f32 = 8.0;
 const KEY_COL: Color32 = Color32::from_rgb(0xc8, 0xc8, 0xc8);
 const KEY_SEL_COL: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 const PAN_LINE_COL: Color32 = Color32::from_rgb(0x38, 0xbd, 0xf8);
@@ -189,8 +189,18 @@ pub fn paint(p: &egui::Painter, body: Rect, it: &TrackItem) {
     paint_audio(p, body, it, AudioClipLane::Volume);
 }
 
+/// Whether `pos` lies within [`LINE_HIT_PX`] vertically of `it`'s active audio line inside `body`.
+pub fn point_on_audio_line(body: Rect, it: &TrackItem, lane: AudioClipLane, pos: Pos2) -> bool {
+    body.contains(pos) && band(body).height() >= 6.0 && (pos.y - audio_y_of(body, lane, audio_val_at(it, lane, t_at(it, body, pos.x)))).abs() <= LINE_HIT_PX
+}
+
 /// Draw the active audio clip keyframe lane (Volume or Panner) over an audio clip at `body`.
 pub fn paint_audio(p: &egui::Painter, body: Rect, it: &TrackItem, lane: AudioClipLane) {
+    paint_audio_with_hover(p, body, it, lane, false);
+}
+
+/// Draw the active audio clip keyframe lane with optional hover highlight for grabbability.
+pub fn paint_audio_with_hover(p: &egui::Painter, body: Rect, it: &TrackItem, lane: AudioClipLane, hovered: bool) {
     let vis = p.clip_rect().intersect(body);
     if band(body).height() < 6.0 || vis.width() <= 0.0 {
         return;
@@ -207,16 +217,18 @@ pub fn paint_audio(p: &egui::Painter, body: Rect, it: &TrackItem, lane: AudioCli
         }
     }
     let pts = audio_line(it, body, lane, vis.min.x, vis.max.x);
-    let line_col = match lane {
-        AudioClipLane::Volume => Color32::WHITE,
-        AudioClipLane::Panner => PAN_LINE_COL,
+    let line_col = match (lane, hovered) {
+        (AudioClipLane::Volume, true) => KEY_SEL_COL,
+        (AudioClipLane::Volume, false) => Color32::WHITE,
+        (AudioClipLane::Panner, true) => Color32::from_rgb(0x7d, 0xd3, 0xfc),
+        (AudioClipLane::Panner, false) => PAN_LINE_COL,
     };
     let key_col = match lane {
         AudioClipLane::Volume => KEY_COL,
         AudioClipLane::Panner => Color32::from_rgb(0x7d, 0xd3, 0xfc),
     };
     p.add(egui::Shape::line(pts.iter().map(|q| *q + vec2(0.0, 1.0)).collect(), Stroke::new(1.0, Color32::BLACK)));
-    p.add(egui::Shape::line(pts, Stroke::new(1.5, line_col)));
+    p.add(egui::Shape::line(pts, Stroke::new(if hovered { 2.2 } else { 1.5 }, line_col)));
     for (_, c) in audio_keys(it, body, lane).into_iter().filter(|(_, c)| vis.expand(6.0).contains(*c)) {
         icons::paint(&p, Rect::from_center_size(c, vec2(9.0, 9.0)), Icon::Keyframe, key_col);
     }

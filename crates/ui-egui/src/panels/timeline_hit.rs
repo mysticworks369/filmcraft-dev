@@ -274,8 +274,8 @@ impl EdgeKind {
 /// is there.
 /// Width/height of a clip's corner fade handle box (px). Sits cleanly inside the top strip
 /// (`body.min.y + 0.5..+8.0`) so normal edge trims below the top corner remain untouched.
-pub const FADE_HANDLE_W: f32 = 9.0;
-pub const FADE_HANDLE_H: f32 = 7.5;
+pub const FADE_HANDLE_W: f32 = 10.0;
+pub const FADE_HANDLE_H: f32 = 8.5;
 
 /// Screen rect of a clip's quick corner fade handle (`Edge::In` top-left, `Edge::Out` top-right).
 /// Slides horizontally to the fade's endpoint once `fade > 0`, and hides on very narrow/short clips.
@@ -332,7 +332,7 @@ pub fn fade_handle_at(seq: &Sequence, layout: &Layout, pos: Pos2) -> Option<(Tra
         let body = Rect::from_min_max(pos2(x0, body_y.min.y), pos2(x1, body_y.max.y));
         for edge in [Edge::In, Edge::Out] {
             if let Some(hr) = fade_handle_rect(body, it.fades.fade_in, it.fades.fade_out, it.duration, edge)
-                && hr.expand2(vec2(1.5, 0.5)).contains(pos)
+                && hr.expand2(vec2(2.5, 2.0)).contains(pos)
             {
                 let active = match edge {
                     Edge::In => it.fades.fade_in > Tick::ZERO,

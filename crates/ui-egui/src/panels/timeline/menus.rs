@@ -274,6 +274,28 @@ pub(super) fn gap_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egu
     }
 }
 
+/// The menu of a right-clicked transition: duration dialog and Clear (Delete).
+pub(super) fn transition_menu(app: &mut FilmcraftApp, ctx: &egui::Context, ui: &mut egui::Ui, id: filmcraft_project::TransitionId) {
+    let dur_label = tl!("Set Transition Duration…");
+    let dr = ui.button(dur_label);
+    app.auto.add("timeline.transitionMenu.setDuration", dr.rect, dur_label);
+    if dr.clicked() {
+        crate::panels::transition_controls::open_duration(app, id);
+        ui.close();
+    }
+    ui.separator();
+    let clear_label = tl!("Clear");
+    let cr = ui.button(clear_label);
+    app.auto.add("timeline.transitionMenu.edit.clear", cr.rect, clear_label);
+    if cr.clicked() {
+        let _ = app.session.execute("timeline.select", json!({"transitions": [id.0]}));
+        if let Err(e) = crate::menus::invoke(app, ctx, "edit.clear", json!({})) {
+            app.ui.status = e;
+        }
+        ui.close();
+    }
+}
+
 /// The clip menu's Multi-Camera submenu: Enable, Flatten, and the cameras of the selected nested
 /// sequence clips (greyed out when none of the selected clips is a nested sequence).
 pub(super) fn multicam_menu(app: &mut FilmcraftApp, ui: &mut egui::Ui, picked: &[&TrackItem]) {

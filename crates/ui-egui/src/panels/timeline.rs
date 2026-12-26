@@ -562,7 +562,43 @@ fn show_inner(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect, pane: crate
     if cap_n > 0 {
         super::timeline_captions::interact(app, ui, seq, caption_area, &layout);
     }
+    draw_toast(&ctx, ui.painter(), content, &t);
     let _ = TICKS_PER_SECOND;
+}
+
+fn toast_id() -> egui::Id {
+    egui::Id::unique("timeline.toast")
+}
+
+/// Show a transient amber-bordered notice over the bottom of the Timeline (e.g., when a
+/// sync-locked track blocks Ripple Delete).
+pub(crate) fn show_toast(ctx: &egui::Context, message: String) {
+    let until = ctx.input(|i| i.time) + 4.5;
+    ctx.data_mut(|d| d.insert_temp(toast_id(), (message, until)));
+    ctx.request_repaint();
+}
+
+fn draw_toast(ctx: &egui::Context, painter: &egui::Painter, content: Rect, t: &Tokens) {
+    let Some((msg, until)) = ctx.data(|d| d.get_temp::<(String, f64)>(toast_id())) else { return };
+    let now = ctx.input(|i| i.time);
+    let left = until - now;
+    if left <= 0.0 {
+        ctx.data_mut(|d| d.remove::<(String, f64)>(toast_id()));
+        return;
+    }
+    let alpha = (left.min(0.4) / 0.4).clamp(0.0, 1.0) as f32;
+    let font = Tokens::ui(11.5);
+    let max_w = (content.width() - 32.0).max(160.0);
+    let galley = painter.layout(msg, font, t.text.gamma_multiply(alpha), max_w);
+    let pad = vec2(12.0, 7.0);
+    let size = galley.size() + pad * 2.0;
+    let rect = Rect::from_center_size(pos2(content.center().x, content.max.y - size.y * 0.5 - 12.0), size);
+    let bg = Color32::from_rgba_unmultiplied(28, 25, 22, (235.0 * alpha) as u8);
+    let border = t.hot_text.gamma_multiply(alpha);
+    painter.rect_filled(rect, 6.0, bg);
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.5, border), StrokeKind::Inside);
+    painter.galley(rect.min + pad, galley, t.text.gamma_multiply(alpha));
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.min(0.2)));
 }
 
 /// Paint the hover preview of a cross-sequence clip drag over the destination timeline (#4682).
@@ -800,7 +836,12 @@ fn draw_clips(
             let body = Rect::from_min_max(pos2(x0, r.rect.min.y + 1.0), pos2(x1.max(x0 + 1.0), r.rect.max.y - 1.0));
             draw_clip(app, ctx, &p, body, it, r.kind, selection.contains(&it.id), &t, rate);
             if volume_line {
-                super::timeline_volume::paint_audio(&p, body, it, app.ui.timeline.audio_clip_lane(it));
+                let lane = app.ui.timeline.audio_clip_lane(it);
+                let hovered = matches!(app.ui.tool, Tool::Selection | Tool::Pen)
+                    && app.tl.drag.is_none()
+                    && !tr.locked
+                    && ctx.input(|i| i.pointer.hover_pos()).is_some_and(|hp| super::timeline_volume::point_on_audio_line(body, it, lane, hp));
+                super::timeline_volume::paint_audio_with_hover(&p, body, it, lane, hovered);
             } else if r.kind == TrackKind::Video && !r.lane {
                 super::timeline_volume::paint_video(&p, body, it, app.ui.timeline.video_clip_lane(it));
             }

@@ -821,6 +821,9 @@ pub fn invoke_command(app: &mut FilmcraftApp, ctx: &egui::Context, id: &str, mut
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
+        if id == "edit.rippleDelete" && e.contains("sync-locked") {
+            crate::panels::timeline::show_toast(ctx, format!("Ripple Delete blocked: {e}"));
+        }
     }
     if r.is_ok() {
         let path = save_path.or_else(|| app.session.path.clone());
