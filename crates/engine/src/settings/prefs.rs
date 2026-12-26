@@ -3,6 +3,10 @@ use super::{Deserialize, FrameRate, Serialize, Tick};
 
 // ------------------------------------------------------------------ category values
 
+fn default_home_view() -> String {
+    "cards".into()
+}
+
 /// Settings ▸ General.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -32,6 +36,12 @@ pub struct GeneralPrefs {
     pub show_mask_tracker_preview: bool,
     /// Most recently opened / saved projects (newest first; not shown in the dialog).
     pub recent_projects: Vec<String>,
+    /// Projects pinned to the top of the Home / Project Picker screen.
+    #[serde(default)]
+    pub pinned_projects: Vec<String>,
+    /// Home / Project Picker layout: `cards` (visual first-frame grid) | `list`.
+    #[serde(default = "default_home_view")]
+    pub home_view: String,
 }
 
 impl Default for GeneralPrefs {
@@ -54,6 +64,8 @@ impl Default for GeneralPrefs {
             show_project_bin_in_tab: true,
             show_mask_tracker_preview: true,
             recent_projects: Vec::new(),
+            pinned_projects: Vec::new(),
+            home_view: default_home_view(),
         }
     }
 }

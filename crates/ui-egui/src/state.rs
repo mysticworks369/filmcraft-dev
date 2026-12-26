@@ -631,6 +631,9 @@ pub struct UiState {
     /// Text panel: caption search filter.
     #[serde(default)]
     pub caption_search: String,
+    /// Home / Project Picker search filter (transient, not persisted).
+    #[serde(skip)]
+    pub home_search: String,
     /// Text panel ▸ Transcript: selected words of the sequence transcript (anchor, end; indices as
     /// `transcript.inspect` lists them).
     #[serde(default)]
@@ -1138,6 +1141,7 @@ impl Default for UiState {
             source: MonitorView::default(),
             project_search: String::new(),
             effects_search: String::new(),
+            home_search: String::new(),
             expanded_bins: vec![],
             expanded_fx: vec!["Video Transitions".into(), "Video Transitions/Dissolve".into()],
             lumetri_grid_folder: None,

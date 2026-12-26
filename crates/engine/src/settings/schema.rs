@@ -754,10 +754,12 @@ impl crate::autosave::Preferences {
         }
         let mut v = self.to_value();
         let d = Self::default().to_value();
-        let keep = self.general.recent_projects.clone();
+        let keep_recent = self.general.recent_projects.clone();
+        let keep_pinned = self.general.pinned_projects.clone();
         v[id] = d[id].clone();
         *self = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        self.general.recent_projects = keep;
+        self.general.recent_projects = keep_recent;
+        self.general.pinned_projects = keep_pinned;
         Ok(())
     }
     /// Remember a project as the most recent one.
@@ -765,6 +767,6 @@ impl crate::autosave::Preferences {
         let r = &mut self.general.recent_projects;
         r.retain(|p| p != path);
         r.insert(0, path.to_string());
-        r.truncate(10);
+        r.truncate(24);
     }
 }

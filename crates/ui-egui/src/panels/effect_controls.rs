@@ -727,6 +727,7 @@ fn seq_name(app: &FilmcraftApp) -> String {
 
 /// The keyframe lane's time ruler: ticks and sequence timecode across the visible zoomed stretch
 /// of the clip.
+#[allow(clippy::too_many_arguments)]
 fn paint_ruler(p: &egui::Painter, lane: Rect, ruler: Rect, it: &TrackItem, rate: filmcraft_time::FrameRate, drop_frame: bool, view: EcView, t: &Tokens) {
     let p = p.with_clip_rect(ruler);
     let dur = it.duration.0.max(1) as f64;
@@ -2148,7 +2149,7 @@ mod lane_tests {
                             it.start = Tick(start);
                             it.duration = Tick(duration);
                             let ruler = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, RULER_H));
-                            paint_ruler(ui.painter(), ruler, &it, filmcraft_time::FrameRate { num, den }, false, EcView::FULL, &t);
+                            paint_ruler(ui.painter(), ruler, ruler, &it, filmcraft_time::FrameRate { num, den }, false, EcView::FULL, &t);
                         }
                     }
                 }
@@ -2169,7 +2170,8 @@ mod lane_tests {
         let ctx = context();
         let t = Tokens::for_kind(Default::default());
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_ruler(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, RULER_H)), &it, rate, false, EcView::FULL, &t);
+            let ruler = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, RULER_H));
+            paint_ruler(ui.painter(), ruler, ruler, &it, rate, false, EcView::FULL, &t);
         });
         out.textures_delta.clear();
         fn texts(s: egui::Shape, out: &mut Vec<String>) {
@@ -2241,7 +2243,7 @@ mod graph_drag_tests {
                 let body = Rect::from_min_size(pos2(8.0, 8.0), vec2(320.0, 200.0));
                 let lane = Rect::from_min_max(pos2(360.0, 8.0), pos2(760.0, 220.0));
                 let mut actions = Vec::new();
-                graph_rows(&mut self.app, ui, body, self.clip, index, None, pd, &effect.params[self.param], &lane, &it, &mut actions);
+                graph_rows(&mut self.app, ui, body, self.clip, index, None, pd, &effect.params[self.param], &lane, &it, &it, &mut actions);
                 run(&mut self.app, ui.ctx(), actions);
             });
             out.textures_delta.clear();

@@ -563,6 +563,7 @@ fn app_creator(
         // voice-over recording reads the microphone through cpal
         session.voiceover.input = Some(Box::new(audio_in::CpalIn::new(&session.prefs.audio_hardware.device_class)));
         let (project, media) = args::project_and_media(&files);
+        let mut open_home = false;
         if let Some(p) = project {
             if let Err(e) = session.execute("file.open", json!({"path": p})) {
                 log::error!("{e}");
@@ -577,12 +578,16 @@ fn app_creator(
                     }
                 }
                 None => {
-                    let _ = session.execute("file.openDemoProject", json!({}));
+                    open_home = true;
                 }
             }
         } else if !startup_flag && session.prefs.general.at_startup == "emptyProject" {
         } else if demo {
             let _ = session.execute("file.openDemoProject", json!({}));
+        } else {
+            // Default startup ("showHome"): open the clean Project Picker / Home screen,
+            // never auto-opening the Demo Project.
+            open_home = true;
         }
         if !media.is_empty() {
             let _ = session.execute("file.import", json!({"paths": media}));
@@ -595,8 +600,16 @@ fn app_creator(
             }
         }
         let mut app = FilmcraftApp::new(session);
-        // A private editor bundle follows its own branch. Keep manual checks available.
-        app.set_startup_update_check(session_notice.is_none() && bundle_resource("dev-profile.txt").is_none());
+        if open_home {
+            app.ui.mode = filmcraft_ui_egui::state::Mode::Import;
+        }
+        // A private FilmCraft Dev bundle follows its own branch: never run update checks or show
+        // upgrade prompts.
+        if bundle_resource("dev-profile.txt").is_some() {
+            app.disable_updates();
+        } else {
+            app.set_startup_update_check(session_notice.is_none());
+        }
         if let Some(health) = session_notice {
             // Updated by ArtCraft Launcher, never by the stable updater.
             app.disable_updates();

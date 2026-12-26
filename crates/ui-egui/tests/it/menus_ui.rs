@@ -351,3 +351,40 @@ fn saving_the_project_says_where_in_the_status_bar() {
     assert_eq!(status(&mut d), format!("Copy of the project saved to {copy}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn home_screen_cards_list_toggle_search_and_pinning() {
+    let mut d = Driver::new();
+    let mut next = d.app().session.prefs.clone();
+    next.general.recent_projects = vec!["/reels/yule.fcproj".into(), "/reels/cat.fcproj".into()];
+    next.general.pinned_projects.clear();
+    next.general.home_view = "cards".into();
+    d.app().session.set_prefs(next).unwrap();
+
+    d.click("header.home");
+    d.frames(3);
+    assert!(d.element_rect("import.search").is_some());
+    assert!(d.element_rect("import.newProject").is_some());
+    assert!(d.element_rect("import.openProject").is_some());
+    assert!(d.element_rect("import.view.cards").is_some());
+    assert!(d.element_rect("import.view.list").is_some());
+
+    // Pin the second project (cat.fcproj) -> rises above yule.fcproj.
+    d.click("import.pin.1");
+    d.frames(3);
+    assert_eq!(d.app().session.prefs.general.pinned_projects, vec!["/reels/cat.fcproj".to_string()]);
+    let r_cat = d.element_rect("import.recent.1").unwrap();
+    let r_yule = d.element_rect("import.recent.0").unwrap();
+    assert!(r_cat[0] < r_yule[0] || r_cat[1] < r_yule[1], "pinned project appears first");
+
+    // Toggle to List view and verify preference persists.
+    d.click("import.view.list");
+    d.frames(3);
+    assert_eq!(d.app().session.prefs.general.home_view, "list");
+
+    // Search filters recent projects cleanly.
+    d.app().ui.home_search = "cat".into();
+    d.frames(2);
+    assert!(d.element_rect("import.recent.1").is_some());
+    assert!(d.element_rect("import.recent.0").is_none());
+}

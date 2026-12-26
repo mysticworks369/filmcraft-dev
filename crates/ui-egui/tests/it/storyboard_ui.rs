@@ -96,23 +96,28 @@ fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_sav
 
     // 3. Click a take card -> opens in Source Monitor and clears its "new" dot.
     assert!(d.element_rect(&format!("storyboard.take.3.{}.new", item_3a.0)).is_some(), "new dot visible before click");
-    d.ok("ui.click", json!({"x": t3a_r[0] + t3a_r[2] * 0.5, "y": t3a_r[1] + t3a_r[3] * 0.65}));
+    d.ok("ui.click", json!({"x": t3a_r[0] + t3a_r[2] * 0.5, "y": t3a_r[1] + t3a_r[3] * 0.40}));
     d.frames(3);
     assert_eq!(d.app().session.state.source_item, Some(item_3a), "clicking thumbnail opens it in Source Monitor");
     assert!(d.element_rect(&format!("storyboard.take.3.{}.new", item_3a.0)).is_none(), "clicking clears the new dot");
 
-    // 4. Exclusive single star per beat + Picks-only filter.
+    // 4. Multiple keeper stars per beat + Picks-only filter.
     d.ok("ui.click", json!({"id": format!("storyboard.take.3.{}.star", item_3a.0)}));
     d.frames(3);
-    assert_eq!(d.app().session.project.storyboard.find_by_number(3).unwrap().starred_item(), Some(item_3a));
+    assert_eq!(d.app().session.project.storyboard.find_by_number(3).unwrap().starred_items(), vec![item_3a]);
 
     d.ok("ui.click", json!({"id": format!("storyboard.take.3.{}.star", demo_video.0)}));
     d.frames(3);
     assert_eq!(
-        d.app().session.project.storyboard.find_by_number(3).unwrap().starred_item(),
-        Some(demo_video),
-        "starring a new take replaces the previous star on that beat"
+        d.app().session.project.storyboard.find_by_number(3).unwrap().starred_items(),
+        vec![item_3a, demo_video],
+        "starring a second take keeps both picks on that beat"
     );
+
+    // Unstar item_3a so only demo_video remains picked for Picks-only check.
+    d.ok("ui.click", json!({"id": format!("storyboard.take.3.{}.star", item_3a.0)}));
+    d.frames(3);
+    assert_eq!(d.app().session.project.storyboard.find_by_number(3).unwrap().starred_items(), vec![demo_video]);
 
     d.ok("ui.click", json!({"id": "storyboard.filterPicks"}));
     d.frames(3);
@@ -180,6 +185,57 @@ fn ai_storyboard_control_bridge_source_open_exclusive_star_timeline_drag_and_sav
     let mut reopened = filmcraft_engine::Session::default();
     reopened.execute("file.open", json!({"path": proj_path.to_string_lossy()})).unwrap();
     assert_eq!(reopened.project.storyboard, d.app().session.project.storyboard);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_board_rail_split_rows_and_persistence() {
+    let mut d = Driver::open(demo_session(), builder().with_size(egui::vec2(1600.0, 1000.0)));
+    let dir = std::env::temp_dir().join(format!("fc-sb-multi-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = dir.join("cat_mug.png");
+    write_test_png(&img);
+
+    let demo_video = d.app().session.project.items.values().find(|it| it.has_video() && it.as_media().is_some()).expect("demo video").id;
+    d.exec("storyboard.addTake", json!({"beat": 1, "label": "Yule hook", "path": img.to_string_lossy()}));
+    d.exec("storyboard.addTake", json!({"beat": 1, "item": demo_video.0}));
+    d.ok("ui.panel.show", json!({"panel": "AI Storyboard"}));
+    d.frames(4);
+
+    // Split Rows separates Photos above Videos in Beat 1.
+    assert!(d.element_rect("storyboard.beat.1.photosHeader").is_none());
+    d.ok("ui.click", json!({"id": "storyboard.splitRows"}));
+    d.frames(3);
+    let ph = d.rect("storyboard.beat.1.photosHeader");
+    let vh = d.rect("storyboard.beat.1.videosHeader");
+    assert!(ph[1] < vh[1], "Photos sub-row appears above Videos sub-row: {ph:?} vs {vh:?}");
+
+    // Create second board and switch back and forth via rail.
+    let c = d.exec("storyboard.createBoard", json!({"name": "Cat Video"}));
+    let cat_id = c["boardId"].as_u64().unwrap();
+    d.exec("storyboard.setBeat", json!({"label": "Cat knocks mug"}));
+    d.frames(3);
+    assert!(d.element_rect("storyboard.board.0").is_some());
+    assert!(d.element_rect("storyboard.board.1").is_some());
+    d.ok("ui.click", json!({"id": "storyboard.board.0"}));
+    d.frames(3);
+    assert_eq!(d.app().session.project.storyboard.active_beats()[0].label, "Yule hook");
+
+    // Move beat from board 0 to Cat Video.
+    let yule_beat_id = d.app().session.project.storyboard.active_beats()[0].id.0;
+    d.exec("storyboard.moveBeat", json!({"beatId": yule_beat_id, "targetBoardId": cat_id}));
+    d.frames(3);
+    assert!(d.app().session.project.storyboard.active_beats().is_empty());
+
+    // Save & reload preserves multiple boards.
+    let proj_path = dir.join("multi.fcproj");
+    d.exec("file.save", json!({"path": proj_path.to_string_lossy()}));
+    let mut reopened = filmcraft_engine::Session::default();
+    reopened.execute("file.open", json!({"path": proj_path.to_string_lossy()})).unwrap();
+    assert_eq!(reopened.project.storyboard.boards.len(), 2);
+    assert_eq!(reopened.project.storyboard.board_by_name("Cat Video").unwrap().beats.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

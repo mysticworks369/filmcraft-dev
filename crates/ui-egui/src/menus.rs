@@ -866,7 +866,10 @@ fn parks_playhead(id: &str) -> bool {
 /// Tell the status bar where a project save went (File ▸ Save, Save As, Save a Copy).
 pub(crate) fn saved_status(app: &mut FilmcraftApp, id: &str, path: &str) {
     match id {
-        "file.save" | "file.saveAs" | "file.saveAll" => app.ui.status = tlf!("Project saved to {path}", path),
+        "file.save" | "file.saveAs" | "file.saveAll" => {
+            app.ui.status = tlf!("Project saved to {path}", path);
+            crate::panels::import_mode::capture_project_poster(app, path);
+        }
         "file.saveCopy" => app.ui.status = tlf!("Copy of the project saved to {path}", path),
         _ => {}
     }

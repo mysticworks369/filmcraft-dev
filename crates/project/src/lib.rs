@@ -52,7 +52,7 @@ pub use script::{
     ScriptColor, ScriptDocument, ScriptElement, ScriptLine, ScriptLineColor, ScriptLineId, ScriptMark, ScriptMarkId, ScriptSlate, ScriptSlateId, ScriptTake,
     ScriptTakeId,
 };
-pub use storyboard::{Storyboard, StoryboardBeat, StoryboardTake};
+pub use storyboard::{BoardId, Storyboard, StoryboardBeat, StoryboardBoard, StoryboardTake};
 pub use transcript::{Speaker, Transcript, Word};
 
 macro_rules! id_type {
@@ -193,6 +193,13 @@ impl Project {
         for beat in &self.storyboard.beats {
             see(beat.id.0);
             beat.takes.iter().for_each(|t| see(t.item.0));
+        }
+        for board in &self.storyboard.boards {
+            see(board.id.0);
+            for beat in &board.beats {
+                see(beat.id.0);
+                beat.takes.iter().for_each(|t| see(t.item.0));
+            }
         }
         // deleting an item leaves these entries behind: a new item taking that id would inherit them
         self.transcripts.keys().chain(self.source_graphics.keys()).chain(self.narrations.keys()).for_each(|i| see(i.0));
